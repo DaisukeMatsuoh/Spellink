@@ -13,6 +13,8 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub mod claudecode;
+pub mod warm;
+pub mod warm_table;
 
 /// One question for the AI.
 #[derive(Debug, Clone, Default)]
@@ -82,6 +84,12 @@ pub trait Provider: Send + Sync {
     /// Answers `r`, streaming through `s`, and returns the whole answer. It must return soon after
     /// `cancel` is cancelled. The caller owns the silence limits; the provider only reports activity.
     fn ask<'a>(&'a self, r: Request, s: Sink, cancel: CancellationToken) -> AskFuture<'a>;
+    /// A question is about to come, with this system prompt and language (docs/spec/ai-warm.md):
+    /// start whatever can be started now. Advisory: it may do nothing, and `ask` must work the
+    /// same without it.
+    fn prepare<'a>(&'a self, _system: String, _lang: String, _log: Arc<dyn Fn(&str) + Send + Sync>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
 }
 
 /// Adapts a function to a provider; the function gets the flat text and the system prompt. It is

@@ -58,6 +58,12 @@ export type ClientMessage =
       lang: Lang;
       layout: LayoutParams;
     }
+  /**
+   * A question is about to come (the handwriting is still being read): the bridge may start the AI
+   * now. Not answered. `lang` is a guess, the language of the last question; the real one is in
+   * the `ask` (docs/spec/ai-warm.md).
+   */
+  | {type: 'prepare'; lang: Lang; layout: LayoutParams}
   | {type: 'cancel'; id: string}
   /** After a dropped connection: send the answer's frames from number `next` on. */
   | {type: 'resume'; id: string; next: number}

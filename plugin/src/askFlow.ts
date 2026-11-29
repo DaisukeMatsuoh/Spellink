@@ -10,7 +10,7 @@ import {MAX_EXTRA_PAGES} from './frames';
 import {flushTrace, setTraceSink, trace} from './trace';
 import {InkDrops, sweepLeftovers, waveNumsOn} from './inkDrops';
 import {loadBridges} from './bridgeConfig';
-import {t} from './i18n';
+import {currentLocale, t} from './i18n';
 import type {BridgeMessage, Lang, LayoutParams, Settings} from './protocol';
 import {
   call,
@@ -60,6 +60,7 @@ export function rememberSettings(s: Settings): void {
 /** For tests: as after a restart of the plugin. */
 export function forgetSettings(): void {
   lastSettings = null;
+  lastQuestionLang = null;
 }
 export function knownSettings(): Settings {
   return lastSettings ?? DEFAULT_SETTINGS;
@@ -100,6 +101,14 @@ export function setQuietMsForTests(ms: number): void {
 /** Answers follow the language the question was written in. */
 function questionLang(q: string): Lang {
   return /[぀-ヿ㐀-鿿]/.test(q) ? 'ja' : 'en';
+}
+
+/** The language of the last question asked since the plugin started (for the bridge's `prepare`). */
+let lastQuestionLang: Lang | null = null;
+
+/** What the next question is likely written in: the last one's language, else the screens'. */
+function guessedLang(): Lang {
+  return lastQuestionLang ?? (currentLocale().startsWith('ja') ? 'ja' : 'en');
 }
 
 /**
@@ -251,6 +260,8 @@ export class AskFlow {
       this.checkpoint();
       const rect = await lassoRect();
       this.checkpoint();
+      const layout = answerLayout(ctx.size, rect);
+      this.prepareAi(layout);
       const question = (await recognizeLasso(ctx.size)).trim();
       this.checkpoint();
       if (!question) {
@@ -275,7 +286,7 @@ export class AskFlow {
             bottom: rect.bottom,
           }
         : undefined;
-      await this.answer(question, answerLayout(ctx.size, rect), ctx, selection);
+      await this.answer(question, layout, ctx, selection);
     } catch (e) {
       this.fault(e);
     } finally {
@@ -465,6 +476,28 @@ export class AskFlow {
   }
 
   // ------------------------------------------------------------------ Preparing: getting ready
+
+  /**
+   * Tells the bridge a question is coming, once the connection is there and while the text is
+   * still being recognised, so that it can start the AI meanwhile (docs/spec/ai-warm.md). Only
+   * advice: it is not answered, and a connection that cannot take it needs no other care (the
+   * question is asked, or the failure is handled, as always).
+   */
+  private prepareAi(layout: LayoutParams): void {
+    this.early?.then(
+      c => {
+        if (this.machine.state !== 'Recognizing' || c !== this.conn) {
+          return; // the text is known already (the ask follows at once), or the question is over
+        }
+        try {
+          c.send({type: 'prepare', lang: guessedLang(), layout});
+        } catch {
+          // closed meanwhile: the early close is remembered by A19; nothing to add
+        }
+      },
+      () => {}, // the failure is taken up by answer()
+    );
+  }
 
   /** Notes when a step happened, the first time only. */
   private mark(step: keyof AskFlow['marks']): void {
@@ -702,6 +735,7 @@ export class AskFlow {
       layout: this.layout,
     });
     this.askSent = true;
+    lastQuestionLang = questionLang(this.question);
     this.mark('asked');
   }
 

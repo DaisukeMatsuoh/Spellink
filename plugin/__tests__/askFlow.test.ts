@@ -932,13 +932,15 @@ describe('connecting while the text is recognised (docs/spec/ask-flow.md, A19)',
       settings,
       closed: 0,
       asked: 0,
+      sent: [] as {type: string; lang?: string; layout?: unknown}[],
       onMessage: (_m: BridgeMessage) => {},
       onClose: (_r: string) => {},
       onBad: (_r: string) => {},
       close() {
         c.closed++;
       },
-      send(m: {type: string; id: string}) {
+      send(m: {type: string; id: string; lang?: string; layout?: unknown}) {
+        c.sent.push(m);
         if (m.type === 'ask') {
           c.asked++;
           setTimeout(() => {
@@ -1058,6 +1060,45 @@ describe('connecting while the text is recognised (docs/spec/ask-flow.md, A19)',
     expect(Object.keys(d)).toEqual(
       expect.arrayContaining(['toAskMs', 'firstLineMs', 'writeMs', 'totalMs']),
     );
+  });
+
+  it('tells the bridge a question is coming while the text is recognised, with the language of the last question', async () => {
+    const c = recorded();
+    jest
+      .spyOn(bridge, 'connectFirst')
+      .mockImplementation(async () => c as never);
+    slowRecognition(150, 'hello');
+    const running = new AskFlow(() => {}).run();
+    await pause(60); // connected, still recognising
+    const early = c.sent.filter(m => m.type === 'prepare');
+    expect(early).toHaveLength(1);
+    expect(early[0].layout).toBeDefined();
+    expect(['ja', 'en']).toContain(early[0].lang);
+    await running;
+    expect(c.sent.filter(m => m.type === 'prepare')).toHaveLength(1); // once
+    // an English question was asked: the next one is expected in English
+    const next = recorded();
+    jest
+      .spyOn(bridge, 'connectFirst')
+      .mockImplementation(async () => next as never);
+    fakeNote.ocrResult = 'what time is it';
+    slowRecognition(120, 'what time is it');
+    const again = new AskFlow(() => {}).run();
+    await pause(60);
+    expect(next.sent.find(m => m.type === 'prepare')?.lang).toBe('en');
+    await again;
+  });
+
+  it('does not tell the bridge when the text is known before the connection is there', async () => {
+    const c = recorded();
+    jest.spyOn(bridge, 'connectFirst').mockImplementation(async () => {
+      await pause(150); // slower than the recognition
+      return c as never;
+    });
+    slowRecognition(20, 'hello');
+    await new AskFlow(() => {}).run();
+    expect(c.sent.filter(m => m.type === 'prepare')).toHaveLength(0);
+    expect(c.asked).toBe(1);
   });
 
   it('the connection drops while the text is recognised: it is made again and the question is asked once', async () => {

@@ -39,6 +39,11 @@ export function startLocaleTracking(): void {
   });
 }
 
+/** The language the screens are shown in now. */
+export function currentLocale(): Locale {
+  return locale;
+}
+
 export function onLocaleChange(l: () => void): () => void {
   listeners.add(l);
   return () => listeners.delete(l);

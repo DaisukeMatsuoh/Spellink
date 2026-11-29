@@ -151,6 +151,7 @@
 - 時間切れ: SDK 呼び出しは通常 15 秒、保存・読み取り・ページ挿入・認識は 60 秒、権限ダイアログの待ちは 5 分（`sdk.ts`）。再接続の確立は 5 秒（`connectFirst`）。無音の判定は 15 秒（ブリッジが約 5 秒おきに生存通知を送る）。
 - AI の無応答の時間切れは、ブリッジが持つ（bridge-run.md の R13）。
 - 不明な型のフレームは、記録して読み飛ばす（`frames.ts`）。
+- **`prepare`（AI の先行起動の合図）**: Recognizing の間に接続ができたら、`prepare`（`lang` は直前の質問の言語を予想、`layout` は `ask` と同じもの）を 1 回送る。助言なので、返事はなく、送れなくても何も起きない（切れていれば A19 が覚える）。認識が先に終わって Preparing に入っていたら、送らない（すぐ `ask` が続く）。ブリッジ側は `docs/spec/ai-warm.md`。
 - **最初の一画までの計測**（ADR 0003 の追記）: 押下・認識・接続・`ask` の送信・最初の出力（`status` の `writing`）・最初の行・最初の一画の時刻を覚え、最初の一画を書いた時に `ask.timeline` を 1 回記録する（`recognizeMs`・`connectWaitMs`〔認識のあと、接続がまだ待たせた時間〕・`toAskMs`・`firstOutputMs`・`firstLineMs`〔`ask` から〕・`writeMs`・`totalMs`〔押下から最初の一画。この値で速さを評価する〕）。
 
 ## 履歴

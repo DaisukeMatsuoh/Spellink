@@ -4,8 +4,11 @@
 
 use super::{AskError, AskFuture, Provider, Request, Sink};
 use serde::Deserialize;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
@@ -143,10 +146,36 @@ struct Delta {
 /// The longest line of CLI output the bridge accepts.
 const MAX_LINE: usize = 4 * 1024 * 1024;
 
+/// A CLI process that was started before its question (docs/spec/ai-warm.md). Dropping it stops
+/// it, and the commands it started (the group is armed).
+struct WarmProcess {
+    child: tokio::process::Child,
+    group: Group,
+}
+
+impl WarmProcess {
+    /// Gives it the question as a user message and closes its input: the CLI answers and ends.
+    async fn ask(&mut self, message: &[u8]) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let Some(mut stdin) = self.child.stdin.take() else {
+            return Err(std::io::Error::other("its input is already used"));
+        };
+        stdin.write_all(message).await?;
+        stdin.shutdown().await
+    }
+
+    /// Why it has ended, if it has (a process we cannot ask is taken as running).
+    fn ended(&mut self) -> Option<String> {
+        self.child.try_wait().ok().flatten().map(|s| s.to_string())
+    }
+}
+
 pub struct Runner {
     pub executable: String,
     pub model: String,
     work_dir: PathBuf,
+    /// A process started before its question, if any (docs/spec/ai-warm.md).
+    warm: super::warm::Slot<WarmProcess>,
     /// Tell the AI the date, zone and OS (ADR 0022).
     environment: bool,
     /// Allowed tool rules (validated by the config); tools are on only when this is not empty.
@@ -160,7 +189,7 @@ impl Runner {
     pub fn new(executable: &str, model: &str) -> Result<Runner, String> {
         let dir = std::env::temp_dir().join(format!("spellink-bridge-{}-{:08x}", std::process::id(), rand::random::<u32>()));
         crate::util::create_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        Ok(Runner { executable: executable.to_string(), model: model.to_string(), work_dir: dir, environment: false, rules: Vec::new(), instructions: String::new() })
+        Ok(Runner { executable: executable.to_string(), model: model.to_string(), work_dir: dir, warm: super::warm::Slot::new(super::warm::TTL), environment: false, rules: Vec::new(), instructions: String::new() })
     }
 
     /// Applies the config's `ai` section (ADR 0022).
@@ -171,8 +200,13 @@ impl Runner {
         self
     }
 
-    fn args(&self, system: &str) -> Vec<String> {
+    /// `streaming_input`: the question comes later, as a message (a process started ahead of it);
+    /// otherwise it is the whole of standard input.
+    fn args(&self, system: &str, streaming_input: bool) -> Vec<String> {
         let mut a: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"].iter().map(|s| s.to_string()).collect();
+        if streaming_input {
+            a.extend(["--input-format", "stream-json"].iter().map(|s| s.to_string()));
+        }
         // T1: tools only for a non-empty allow list; the rules go to the CLI as they are (T2)
         if self.rules.is_empty() {
             a.extend(["--tools".into(), String::new()]);
@@ -195,38 +229,66 @@ impl Runner {
     /// (message and thinking events, not only visible text). A process that has started but whose
     /// model never answers — the network to the AI is down, the service is overloaded — is told
     /// apart from one that is working, long before any text exists.
-    async fn run(&self, req: Request, sink: Sink, cancel: CancellationToken) -> Result<String, AskError> {
-        let mut system = req.system.clone();
+    /// The system prompt the CLI gets: what the bridge said, the date and the OS (ADR 0022), and
+    /// the owner's standing instructions.
+    async fn full_system(&self, system: &str, lang: &str) -> String {
+        let mut system = system.to_string();
         if self.environment {
             let now = super::local_now().await;
-            system = format!("{system}\n{}", super::environment_note(&req.lang, &now, !self.rules.is_empty()));
+            system = format!("{system}\n{}", super::environment_note(lang, &now, !self.rules.is_empty()));
         }
         if !self.instructions.is_empty() {
-            system = format!("{system}\n{}", super::instructions_note(&req.lang, &self.instructions));
+            system = format!("{system}\n{}", super::instructions_note(lang, &self.instructions));
         }
+        system
+    }
+
+    /// Starts the CLI in its own process group, so the commands it starts can be stopped with it (T6).
+    fn start(&self, system: &str, streaming_input: bool) -> std::io::Result<WarmProcess> {
         let mut command = tokio::process::Command::new(&self.executable);
         #[cfg(unix)]
-        command.process_group(0); // its own group, so the commands it starts can be stopped with it (T6)
-        let mut child = command
-            .args(self.args(&system))
+        command.process_group(0);
+        let child = command
+            .args(self.args(system, streaming_input))
             .current_dir(&self.work_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             // dropping the future (a cancelled or timed-out answer) must not leave the CLI running
             .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| AskError::Failed(format!("{}: {e}", self.executable)))?;
+            .spawn()?;
+        let group = Group::of(&child);
+        Ok(WarmProcess { child, group })
+    }
 
-        let mut group = Group::of(&child);
-        let mut stdin = child.stdin.take().expect("piped");
+    async fn run(&self, req: Request, sink: Sink, cancel: CancellationToken) -> Result<String, AskError> {
+        let system = self.full_system(&req.system, &req.lang).await;
         let question = req.flat();
+        // A process started for exactly this system prompt only needs the question (W3). One that
+        // cannot be written to has ended since it was checked: nothing was asked, so the usual
+        // start below answers instead.
+        let mut warm = None;
+        if let super::warm::Taken::Warm(mut p) = self.warm.take(&req.system, &|p: &mut WarmProcess| p.ended(), &sink.tool) {
+            let line = format!("{}\n", serde_json::json!({"type": "user", "message": {"role": "user", "content": question}}));
+            if p.ask(line.as_bytes()).await.is_ok() {
+                warm = Some(p);
+            }
+        }
+        let started_warm = warm.is_some();
+        let WarmProcess { mut child, mut group } = match warm {
+            Some(p) => p,
+            None => self.start(&system, false).map_err(|e| AskError::Failed(format!("{}: {e}", self.executable)))?,
+        };
+        let mut stdin = child.stdin.take();
         // The CLI reads all of stdin before it answers; writing from a task keeps a full pipe from
         // stalling us (and a CLI that exits early only closes it).
-        tokio::spawn(async move {
-            let _ = stdin.write_all(question.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        });
+        if let (false, Some(mut stdin)) = (started_warm, stdin.take()) {
+            let question = question.clone();
+            tokio::spawn(async move {
+                let _ = stdin.write_all(question.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
         let mut stderr = child.stderr.take().expect("piped");
         let stderr_task = tokio::spawn(async move {
             let mut buf = Vec::new();
@@ -322,6 +384,14 @@ impl Provider for Runner {
 
     fn ask<'a>(&'a self, r: Request, s: Sink, cancel: CancellationToken) -> AskFuture<'a> {
         Box::pin(self.run(r, s, cancel))
+    }
+
+    /// Starts the CLI ahead of the question and keeps it (docs/spec/ai-warm.md).
+    fn prepare<'a>(&'a self, system: String, lang: String, log: Arc<dyn Fn(&str) + Send + Sync>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let full = self.full_system(&system, &lang).await;
+            self.warm.prepare(&system, || self.start(&full, true).map_err(|e| format!("{}: {e}", self.executable)), &|p: &mut WarmProcess| p.ended(), &log);
+        })
     }
 }
 
@@ -528,6 +598,95 @@ mod tests {
         assert!(got.contains("--tools\n\n--strict"), "the tools argument is an empty string: {got}");
     }
 
+    /// Starts a CLI ahead of its question; as with `ask_script`, a start that raced a write of an
+    /// executable ("Text file busy") never ran, so it is made again.
+    async fn prepare_script(r: &Runner, system: &str, lang: &str) {
+        let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
+        for _ in 0..40 {
+            r.prepare(system.into(), lang.into(), log.clone()).await;
+            if r.warm.state() == super::super::warm_table::WarmState::Ready {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// A CLI that records what it was given and what it was asked.
+    fn recording_cli(dir: &std::path::Path) -> (String, std::path::PathBuf, std::path::PathBuf) {
+        let (args, stdin) = (dir.join("args.txt"), dir.join("stdin.txt"));
+        let exe = script(
+            &dir.join("claude"),
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > {}\ncat > {}\nprintf '%s\\n' '{}'\nprintf '%s\\n' '{{\"type\":\"result\",\"is_error\":false}}'\n",
+                args.display(),
+                stdin.display(),
+                delta("はい")
+            ),
+        );
+        (exe, args, stdin)
+    }
+
+    #[tokio::test]
+    async fn a_process_started_ahead_is_given_the_question_as_a_message() {
+        // W3: the same system prompt, so the process that is already running answers
+        let d = tempfile::tempdir().unwrap();
+        let (exe, args, stdin) = recording_cli(d.path());
+        let r = Runner::new(&exe, "").unwrap();
+        prepare_script(&r, "sys", "ja").await;
+        assert_eq!(r.warm.state(), super::super::warm_table::WarmState::Ready, "the CLI could not be started ahead");
+        let request = Request { system: "sys".into(), question: "今日は？".into(), lang: "ja".into(), ..Default::default() };
+        let answer = r.ask(request, Sink::silent(), CancellationToken::new()).await.unwrap();
+        assert_eq!(answer, "はい");
+        let (args, stdin) = (std::fs::read_to_string(args).unwrap(), std::fs::read_to_string(stdin).unwrap());
+        assert!(args.contains("--input-format\nstream-json") && args.contains("--system-prompt\nsys"), "{args}");
+        let msg: serde_json::Value = serde_json::from_str(stdin.trim()).expect("one JSON message");
+        assert_eq!((msg["type"].as_str(), msg["message"]["role"].as_str()), (Some("user"), Some("user")));
+        assert!(msg["message"]["content"].as_str().unwrap().contains("今日は？"), "{stdin}");
+        assert_eq!(r.warm.state(), super::super::warm_table::WarmState::Empty, "a used process is not kept");
+    }
+
+    #[tokio::test]
+    async fn a_process_started_for_another_system_prompt_is_not_used() {
+        // W5: the language was guessed wrong; the usual start answers, as fast as it always did
+        let d = tempfile::tempdir().unwrap();
+        let (exe, args, stdin) = recording_cli(d.path());
+        let r = Runner::new(&exe, "").unwrap();
+        prepare_script(&r, "japanese prompt", "ja").await;
+        let request = Request { system: "english prompt".into(), question: "what time is it".into(), lang: "en".into(), ..Default::default() };
+        let answer = ask_script(&r, request, Sink::silent(), CancellationToken::new()).await.unwrap();
+        assert_eq!(answer, "はい");
+        let (args, stdin) = (std::fs::read_to_string(args).unwrap(), std::fs::read_to_string(stdin).unwrap());
+        assert!(!args.contains("--input-format") && args.contains("--system-prompt\nenglish prompt"), "{args}");
+        assert!(stdin.contains("what time is it") && !stdin.contains("\"role\""), "the question is plain text on standard input: {stdin}");
+    }
+
+    #[tokio::test]
+    async fn a_cli_that_cannot_be_started_ahead_still_answers_and_warm_start_is_off() {
+        // W7: this CLI ends at once when started in the streaming input form (an old version)
+        let d = tempfile::tempdir().unwrap();
+        let exe = script(
+            &d.path().join("claude"),
+            &format!("#!/bin/sh\ncase \"$*\" in *--input-format*) exit 3;; esac\ncat >/dev/null\nprintf '%s\\n' '{}'\nprintf '%s\\n' '{{\"type\":\"result\",\"is_error\":false}}'\n", delta("はい")),
+        );
+        let r = Runner::new(&exe, "").unwrap();
+        prepare_script(&r, "sys", "ja").await;
+        tokio::time::sleep(Duration::from_millis(300)).await; // it ends
+        let answer = ask_script(&r, req(), Sink::silent(), CancellationToken::new()).await.unwrap();
+        assert_eq!(answer, "はい", "the question is answered the usual way");
+        assert_eq!(r.warm.state(), super::super::warm_table::WarmState::Off);
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_process_ahead_is_the_usual_one() {
+        // W4
+        let d = tempfile::tempdir().unwrap();
+        let (exe, args, _) = recording_cli(d.path());
+        let r = Runner::new(&exe, "").unwrap();
+        ask_script(&r, req(), Sink::silent(), CancellationToken::new()).await.unwrap();
+        assert!(!std::fs::read_to_string(args).unwrap().contains("--input-format"));
+        assert_eq!(r.warm.state(), super::super::warm_table::WarmState::Empty);
+    }
+
     #[test]
     fn it_is_a_provider_and_has_a_name() {
         let p: Box<dyn Provider> = Box::new(Runner::new("claude", "").unwrap());
@@ -535,7 +694,7 @@ mod tests {
     }
 
     fn args_of(r: &Runner) -> Vec<String> {
-        r.args("sys")
+        r.args("sys", false)
     }
 
     #[test]

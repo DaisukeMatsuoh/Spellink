@@ -18,7 +18,10 @@ updates:
     open-pull-requests-limit: 5
     # React Native and React run inside Supernote's app: the plugin must match the version the SDK
     # was built for, so these are never updated by themselves (not even patches). The CLI is only a
-    # build tool and may take patches.
+    # build tool and may take patches (it was moved to 21 once, by hand, for an advisory in the
+    # XML parser it pulls in). Babel and ESLint are tied to the React Native 0.79 toolchain
+    # (@react-native/babel-preset needs Babel 7, @react-native/eslint-config needs ESLint 8): their
+    # major versions cannot be installed next to it, so they wait for the SDK's React Native.
     ignore:
       - dependency-name: react
       - dependency-name: react-native
@@ -27,6 +30,10 @@ updates:
       - dependency-name: "@types/react"
       - dependency-name: "@react-native-community/*"
         update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: "@babel/*"
+        update-types: [version-update:semver-major]
+      - dependency-name: eslint
+        update-types: [version-update:semver-major]
     groups:
       plugin-minor-and-patch:
         update-types: [minor, patch]

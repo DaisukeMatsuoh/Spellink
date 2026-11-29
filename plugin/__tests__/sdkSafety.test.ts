@@ -414,7 +414,6 @@ describe('permissions and screens use the common path', () => {
 
 describe('the page procedures follow their tables (docs/spec/page-turn.md)', () => {
   const file = () => require('../__mocks__/sn-plugin-lib').PluginFileAPI;
-  const comm = () => require('../__mocks__/sn-plugin-lib').PluginCommAPI;
   const events = () => dumpTrace().map(e => e.k);
   afterEach(() => jest.restoreAllMocks());
 

@@ -23,7 +23,8 @@ import {
 } from './sdk';
 
 const READ_CHUNK = 32;
-const MAX_STROKES = 80;
+// A Japanese character is 10-20 strokes, so a real question is hundreds to a few thousand.
+const MAX_STROKES = 5000;
 const ACK_WAIT_MS = 15000;
 /** Strokes and text boxes: what the firmware's recognition accepts (as in `recognizeLasso`). */
 const RECOGNIZABLE = new Set([0, 500, 501, 502]);
@@ -31,10 +32,16 @@ const RECOGNIZABLE = new Set([0, 500, 501, 502]);
 const ms = (since: number) => Date.now() - since;
 
 /** The points of the stroke elements as [x, y, x, y, …] lists, and how long that took. */
-async function pointsOf(elements: Element[]): Promise<number[][]> {
+async function pointsOf(
+  elements: Element[],
+  log: Log,
+): Promise<number[][]> {
   const strokes = elements
     .filter(e => e.type === 0 && e.stroke?.points)
     .slice(0, MAX_STROKES);
+  if (elements.filter(e => e.type === 0).length > MAX_STROKES) {
+    log(`(only the first ${MAX_STROKES} strokes are read)`);
+  }
   const out: number[][] = [];
   for (let i = 0; i < strokes.length; i += READ_CHUNK) {
     const part = await Promise.all(
@@ -121,7 +128,7 @@ export async function lassoSpeedProbe(log: Log): Promise<void> {
 
     // 2. Their points.
     t = Date.now();
-    const strokes = await pointsOf(elements);
+    const strokes = await pointsOf(elements, log);
     const pointCount = strokes.reduce((n, s) => n + s.length / 2, 0);
     log(
       `2. points of ${strokes.length} strokes (${pointCount} points): ${ms(t)} ms`,

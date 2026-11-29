@@ -56,27 +56,28 @@ fn blocks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Block>, D::Error
     Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
-/// The longest piece of a command or a tool's output that goes to the log (ADR 0022, X6).
-const LOG_CHARS: usize = 500;
-
-fn clip(s: &str) -> String {
-    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one.chars().count() > LOG_CHARS { one.chars().take(LOG_CHARS).collect::<String>() + "…" } else { one }
-}
-
-/// One line for the log for each tool use or result in the event.
+/// One line for the log for each tool use or result in the event. Only the shape is
+/// logged — the tool's name, whether it was refused or failed, and how long the command
+/// and the output are — never their content: an allowed command can print a file that
+/// holds secrets, and the log is kept (ADR 0022, X6).
 fn tool_lines(m: &Message) -> Vec<String> {
     m.content
         .iter()
         .filter_map(|b| match b.kind.as_str() {
-            "tool_use" => Some(format!("tool use: {} {}", b.name, clip(b.input.get("command").and_then(|c| c.as_str()).unwrap_or(&b.input.to_string())))),
-            "tool_result" => {
-                let text = match &b.content {
-                    serde_json::Value::String(s) => s.clone(),
-                    serde_json::Value::Array(a) => a.iter().filter_map(|x| x.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join(" "),
-                    _ => String::new(),
+            "tool_use" => {
+                let what = match b.input.get("command").and_then(|c| c.as_str()) {
+                    Some(c) => format!("command of {} chars", c.chars().count()),
+                    None => format!("input of {} chars", b.input.to_string().chars().count()),
                 };
-                Some(format!("tool {}: {}", if b.is_error { "refused or failed" } else { "result" }, clip(&text)))
+                Some(format!("tool use: {} ({})", b.name, what))
+            }
+            "tool_result" => {
+                let chars = match &b.content {
+                    serde_json::Value::String(s) => s.chars().count(),
+                    serde_json::Value::Array(a) => a.iter().filter_map(|x| x.get("text").and_then(|t| t.as_str())).map(|t| t.chars().count()).sum(),
+                    _ => 0,
+                };
+                Some(format!("tool {}: {} chars", if b.is_error { "refused or failed" } else { "result" }, chars))
             }
             _ => None,
         })
@@ -750,9 +751,9 @@ mod tests {
         assert_eq!(*signs.lock().unwrap(), vec![true; 5], "tool events count as the model working");
         let got = lines.lock().unwrap().clone();
         assert_eq!(got.len(), 3, "{got:?}");
-        assert_eq!(got[0], "tool use: Bash date");
-        assert!(got[1].starts_with("tool result: xxx") && got[1].chars().count() < 520, "X6: only the start is logged: {}", got[1].len());
-        assert_eq!(got[2], "tool refused or failed: Permission to use Bash has been denied");
+        assert_eq!(got[0], "tool use: Bash (command of 4 chars)");
+        assert_eq!(got[1], "tool result: 2000 chars", "X6: only the length is logged, never the content");
+        assert_eq!(got[2], "tool refused or failed: 38 chars");
     }
 
     /// The pid a script wrote, once it has.

@@ -100,13 +100,20 @@ export async function lassoSpeedProbe(log: Log): Promise<void> {
     // 1. The strokes of the selection (or, with none, those of the page: then the page read is
     //    shown too, saving included).
     let t = Date.now();
-    elements =
-      (await call<Element[] | null>('getLassoElements', () =>
-        PluginCommAPI.getLassoElements(),
-      )) ?? [];
+    // The diagnostics page has no selection (opening it drops the lasso), so a refusal here is
+    // the normal case: it is logged, and the whole page is measured instead.
     let source = 'lasso';
+    let lassoWhy = '';
+    try {
+      elements =
+        (await call<Element[] | null>('getLassoElements', () =>
+          PluginCommAPI.getLassoElements(),
+        )) ?? [];
+    } catch (e) {
+      lassoWhy = (e as Error).message;
+    }
     if (elements.length === 0) {
-      source = 'page (no lasso selection)';
+      source = `whole page (no lasso selection${lassoWhy ? `: ${lassoWhy}` : ''})`;
       t = Date.now();
       elements = await readPage(ctx.filePath, ctx.page);
     }

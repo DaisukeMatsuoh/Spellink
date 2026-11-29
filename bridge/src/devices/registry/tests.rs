@@ -291,8 +291,8 @@ fn validators() {
         // 43 characters whose last one leaves bits set that a 32-byte value cannot have: not canonical
         (format!("{}B", "A".repeat(42)), false),
     ];
-    for (s, want) in secrets {
-        assert_eq!(valid_secret(&s), want, "valid_secret({s:?})");
+    for (case, (s, want)) in secrets.into_iter().enumerate() {
+        assert_eq!(valid_secret(&s), want, "valid_secret, case {case}");
     }
     for (c, want) in [("12345678", true), ("00000000", true), ("1234567", false), ("123456789", false), ("1234567a", false), ("", false), ("１２３４５６７８", false)] {
         assert_eq!(valid_code(c), want, "valid_code({c:?})");
@@ -533,9 +533,9 @@ fn secrets_and_ids_need_working_randomness() {
     let id = new_id(&mut counter_rand(0)).unwrap();
     assert!(valid_id(&id), "{id}");
     let s = new_secret(&mut counter_rand(0)).unwrap();
-    assert!(valid_secret(&s), "{s}");
+    assert!(valid_secret(&s), "a secret from a counter source is not valid");
     let (a, b) = (new_secret(&mut os_rand()).unwrap(), new_secret(&mut os_rand()).unwrap());
-    assert!(valid_secret(&a) && a != b, "the operating system's source gives different secrets");
+    assert!(valid_secret(&a) && a != b, "the operating system's source gives different valid secrets");
 }
 
 #[test]
@@ -1011,7 +1011,7 @@ fn reissue_gives_a_new_b_and_drops_k() {
     h.reg.reissue(&id).unwrap();
     h.must_status(&id, "issued");
     let (b, k) = h.reg.secrets(&id).unwrap();
-    assert!(!b.is_empty() && b != old_b && k.is_empty() && h.gen_of(&id) == 2, "B {b:?} K {k:?}");
+    assert!(!b.is_empty() && b != old_b && k.is_empty() && h.gen_of(&id) == 2, "a reissue gives a new B, no K, and generation 2");
     assert_eq!(h.closed(), vec![id.clone()], "the old K's sessions must end");
     // the old package (generation 1) is refused
     assert_eq!(h.reg.request(&id, 1, "11111111", Arc::new(FakeConn::default())), Err(Error::UnknownDevice), "old generation");
@@ -1120,8 +1120,9 @@ fn active_secrets_lists_every_valid_secret() {
         .active_secrets()
         .into_iter()
         .map(|s| {
-            assert!(valid_secret(&s.secret), "bad secret for {}", s.id);
-            format!("{}/{}", s.id, if s.is_k { "K" } else { "B" })
+            let (id, ok) = (s.id.clone(), valid_secret(&s.secret));
+            assert!(ok, "a secret of {id} is not valid");
+            format!("{}/{}", id, if s.is_k { "K" } else { "B" })
         })
         .collect();
     let mut want = vec![format!("{issued}/B"), format!("{granted}/B"), format!("{granted}/K"), format!("{active}/K")];

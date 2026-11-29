@@ -53,13 +53,23 @@ fn admit(api: &Api, peer: SocketAddr) -> Result<(), ApiError> {
     if api.limiter.allow(&peer.ip().to_string(), Instant::now()) { Ok(()) } else { Err(ApiError::TooMany("rate_limited")) }
 }
 
+/// Reads a request body as `T`. The body is the network's: its size is checked here (also when the
+/// router's limit is not in front), and `T` is a flat struct of strings and numbers that refuses
+/// fields it does not know. What it says is checked afterwards, by its signature.
+fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
+    if body.len() > MAX_BODY {
+        return Err(ApiError::BadRequest("too_large"));
+    }
+    serde_json::from_slice(body).map_err(|_| ApiError::BadRequest("bad_json"))
+}
+
 async fn register(State(api): State<Api>, ConnectInfo(peer): ConnectInfo<SocketAddr>, body: Bytes) -> Response {
-    let r = admit(&api, peer).and_then(|()| serde_json::from_slice::<RegisterReq>(&body).map_err(|_| ApiError::BadRequest("bad_json"))).and_then(|req| api.names.register(&req, now()));
+    let r = admit(&api, peer).and_then(|()| parse_body::<RegisterReq>(&body)).and_then(|req| api.names.register(&req, now()));
     reply(r, api.log.as_ref())
 }
 
 async fn acme(State(api): State<Api>, ConnectInfo(peer): ConnectInfo<SocketAddr>, body: Bytes) -> Response {
-    let r = admit(&api, peer).and_then(|()| serde_json::from_slice::<AcmeReq>(&body).map_err(|_| ApiError::BadRequest("bad_json"))).and_then(|req| api.names.acme(&req, now()));
+    let r = admit(&api, peer).and_then(|()| parse_body::<AcmeReq>(&body)).and_then(|req| api.names.acme(&req, now()));
     reply(r, api.log.as_ref())
 }
 
@@ -94,6 +104,17 @@ mod tests {
         let status = resp.status().as_u16();
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
         (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[test]
+    fn a_body_is_read_only_within_its_size_and_its_fields() {
+        let ok = r#"{"id":"a","op":"set","value":"v","time":1,"nonce":"n","signature":"s"}"#.to_string();
+        assert!(parse_body::<AcmeReq>(ok.as_bytes()).is_ok());
+        let big = vec![b' '; MAX_BODY + 1];
+        assert!(matches!(parse_body::<AcmeReq>(&big), Err(ApiError::BadRequest("too_large"))));
+        let extra = ok.replace('}', r#","admin":true}"#);
+        assert!(matches!(parse_body::<AcmeReq>(extra.as_bytes()), Err(ApiError::BadRequest("bad_json"))), "an unknown field is refused");
+        assert!(matches!(parse_body::<AcmeReq>(b"not json"), Err(ApiError::BadRequest("bad_json"))));
     }
 
     #[tokio::test]

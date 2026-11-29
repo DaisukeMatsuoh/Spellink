@@ -60,7 +60,10 @@ fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ApiError
     if body.len() > MAX_BODY {
         return Err(ApiError::BadRequest("too_large"));
     }
-    serde_json::from_slice(body).map_err(|_| ApiError::BadRequest("bad_json"))
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let value = T::deserialize(&mut de).map_err(|_| ApiError::BadRequest("bad_json"))?;
+    de.end().map_err(|_| ApiError::BadRequest("bad_json"))?; // nothing may follow the value
+    Ok(value)
 }
 
 async fn register(State(api): State<Api>, ConnectInfo(peer): ConnectInfo<SocketAddr>, body: Bytes) -> Response {

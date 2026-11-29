@@ -1115,20 +1115,21 @@ fn active_secrets_lists_every_valid_secret() {
     let active = h.active("active", "22222222").0;
     let revoked = h.add("revoked");
     h.reg.revoke(&revoked).unwrap();
+    let mut all_valid = true;
     let mut got: Vec<String> = h
         .reg
         .active_secrets()
         .into_iter()
         .map(|s| {
-            let (id, ok) = (s.id.clone(), valid_secret(&s.secret));
-            assert!(ok, "a secret of {id} is not valid");
-            format!("{}/{}", id, if s.is_k { "K" } else { "B" })
+            all_valid &= valid_secret(&s.secret);
+            format!("{}/{}", s.id, if s.is_k { "K" } else { "B" })
         })
         .collect();
+    assert!(all_valid, "every active secret is a valid secret");
     let mut want = vec![format!("{issued}/B"), format!("{granted}/B"), format!("{granted}/K"), format!("{active}/K")];
     got.sort();
     want.sort();
-    assert_eq!(got, want);
+    assert!(got == want, "the active secrets are not those of the expected devices and kinds"); // not assert_eq!: it would print what came from the secrets' list
 }
 
 #[test]

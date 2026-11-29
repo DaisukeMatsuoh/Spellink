@@ -914,3 +914,150 @@ describe('reconnecting (docs/spec/ask-flow.md, S5)', () => {
     expect(spy).toHaveBeenCalledTimes(1); // never reconnected
   });
 });
+
+describe('connecting while the text is recognised (docs/spec/ask-flow.md, A19)', () => {
+  const comm = require('../__mocks__/sn-plugin-lib').PluginCommAPI;
+  const bridge = require('../src/bridgeClient');
+  const settings = {
+    showProgress: false,
+    lineTilt: true,
+    thinkingAnimation: false,
+    avoidOverwriting: false,
+    busyNotice: true,
+  };
+  /** A connection that records what is done to it. */
+  const recorded = () => {
+    const c = {
+      name: 'fake',
+      settings,
+      closed: 0,
+      asked: 0,
+      onMessage: (_m: BridgeMessage) => {},
+      onClose: (_r: string) => {},
+      onBad: (_r: string) => {},
+      close() {
+        c.closed++;
+      },
+      send(m: {type: string; id: string}) {
+        if (m.type === 'ask') {
+          c.asked++;
+          setTimeout(() => {
+            c.onMessage(line(m.id, 0, 0, [stroke()]));
+            c.onMessage(done(m.id));
+          }, 0);
+        }
+      },
+    };
+    return c;
+  };
+  /** Recognition that takes `ms` and then gives `text`. */
+  const slowRecognition = (ms: number, text: string | null) =>
+    jest.spyOn(comm, 'recognizeElements').mockImplementation(async () => {
+      await pause(ms);
+      return {success: true, result: text};
+    });
+
+  beforeEach(() => {
+    fakeNote.reset();
+    fakeNote.ocrResult = 'hello';
+    fakeNote.lasso = [{type: 0} as never]; // something to recognise
+    forgetSettings();
+    rememberSettings(settings);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('the connection is being made before the recognition has finished', async () => {
+    const order: string[] = [];
+    slowRecognition(150, 'hello');
+    jest.spyOn(bridge, 'connectFirst').mockImplementation(async () => {
+      order.push('connect');
+      return recorded() as never;
+    });
+    const flow = new AskFlow(() => {});
+    void flow.run();
+    await pause(80); // the recognition is still running
+    expect(order).toEqual(['connect']);
+    await pause(400);
+  });
+
+  it('a question that is recognised asks over that connection, once', async () => {
+    const c = recorded();
+    const connect = jest
+      .spyOn(bridge, 'connectFirst')
+      .mockImplementation(async () => c as never);
+    slowRecognition(50, 'hello');
+    const states: AskState[] = [];
+    await new AskFlow(s => states.push(s)).run();
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(c.asked).toBe(1);
+    expect(states[states.length - 1].failed).toBeFalsy();
+  });
+
+  it('nothing recognised (A5): the connection made meanwhile is closed, and the user is told about the text, not the bridge', async () => {
+    const c = recorded();
+    jest
+      .spyOn(bridge, 'connectFirst')
+      .mockImplementation(async () => c as never);
+    slowRecognition(30, null);
+    const states: AskState[] = [];
+    await new AskFlow(s => states.push(s)).run();
+    expect(c.asked).toBe(0);
+    expect(c.closed).toBeGreaterThan(0);
+    expect(states[states.length - 1].message).toBe(t('noText'));
+  });
+
+  it('nothing recognised and no bridge: still the text that is reported', async () => {
+    jest.spyOn(bridge, 'connectFirst').mockRejectedValue(new Error('refused'));
+    slowRecognition(30, null);
+    const states: AskState[] = [];
+    await new AskFlow(s => states.push(s)).run();
+    expect(states[states.length - 1].message).toBe(t('noText'));
+  });
+
+  it('no bridge: the failure is reported once the text is recognised, with the usual message', async () => {
+    jest.spyOn(bridge, 'connectFirst').mockRejectedValue(new Error('refused'));
+    slowRecognition(30, 'hello');
+    const states: AskState[] = [];
+    await new AskFlow(s => states.push(s)).run();
+    const last = states[states.length - 1];
+    expect(last.failed).toBe(true);
+    expect(last.finished).toBe(true);
+    expect(dumpTrace().find(e => e.k === 'ask.never')).toBeUndefined();
+  });
+
+  it('cancelled while recognising: the connection is closed, also when it arrives later', async () => {
+    const c = recorded();
+    jest.spyOn(bridge, 'connectFirst').mockImplementation(async () => {
+      await pause(120); // the connection takes longer than the cancel
+      return c as never;
+    });
+    slowRecognition(300, 'hello');
+    const flow = new AskFlow(() => {});
+    const running = flow.run();
+    await pause(30);
+    flow.cancel();
+    await running;
+    await pause(200);
+    expect(c.asked).toBe(0);
+    expect(c.closed).toBeGreaterThan(0);
+  });
+
+  it('the connection drops while the text is recognised: it is made again and the question is asked once', async () => {
+    const first = recorded();
+    const second = recorded();
+    const connect = jest
+      .spyOn(bridge, 'connectFirst')
+      .mockImplementationOnce(async () => first as never)
+      .mockImplementation(async () => second as never);
+    slowRecognition(150, 'hello');
+    const states: AskState[] = [];
+    const running = new AskFlow(s => states.push(s)).run();
+    await pause(60);
+    first.onClose('gone'); // the relay dropped it in the meantime
+    await running;
+    expect(first.asked).toBe(0);
+    expect(second.asked).toBe(1);
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(states[states.length - 1].failed).toBeFalsy();
+  });
+});

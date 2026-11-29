@@ -165,6 +165,11 @@ export class AskFlow {
   private traceTimer: ReturnType<typeof setInterval> | null = null;
   /** Set when the connection drops after it was made but before the question was sent. */
   private earlyClose: string | null = null;
+  /**
+   * The connection, being made while the text is recognised (A19): the recognition takes a second
+   * or two and the connection has nothing to wait for. `answer()` takes it up.
+   */
+  private early: Promise<BridgeConnection> | null = null;
   private settle: {resolve: () => void; reject: (e: Error) => void} | null =
     null;
 
@@ -223,6 +228,7 @@ export class AskFlow {
       }
       this.machine.dispatch('Granted'); // CheckingPermission → Recognizing
       this.update({message: t('recognizing')});
+      this.startConnecting();
       const ctx = await noteContext();
       this.checkpoint();
       const rect = await lassoRect();
@@ -254,6 +260,7 @@ export class AskFlow {
     } catch (e) {
       this.fault(e);
     } finally {
+      this.conn?.close(); // a question that ended before `answer()` (no text, cancelled) still holds one
       this.conclude();
     }
   }
@@ -415,6 +422,10 @@ export class AskFlow {
           this.update({message: t('thinking')});
         }
       },
+      A19: arg =>
+        trace('ask.earlyConnection', {
+          err: (arg as Error | string)?.toString(),
+        }),
     };
   }
 
@@ -430,6 +441,40 @@ export class AskFlow {
   }
 
   // ------------------------------------------------------------------ Preparing: getting ready
+
+  /**
+   * Starts connecting (once). What happens to the connection while the question is still being
+   * recognised is only remembered (A19): a close before the question is sent is made good by
+   * `converse()`, a failure is taken up by `answer()`, and a question that has already ended
+   * (cancelled, no text, failed) closes the connection when it arrives.
+   */
+  private startConnecting(): void {
+    if (this.early) {
+      return;
+    }
+    const made = loadBridges().then(({endpoints}) => connectFirst(endpoints));
+    this.early = made;
+    made.then(
+      c => {
+        if (this.terminal()) {
+          c.close();
+          return;
+        }
+        this.conn = c;
+        c.onClose = reason => {
+          this.earlyClose = reason; // nothing was sent yet: converse() starts over
+          if (this.machine.state === 'Recognizing') {
+            this.machine.dispatch('Closed', reason);
+          }
+        };
+      },
+      e => {
+        if (this.machine.state === 'Recognizing') {
+          this.machine.dispatch('NoBridge', e);
+        }
+      },
+    );
+  }
 
   private async answer(
     question: string,
@@ -479,22 +524,18 @@ export class AskFlow {
 
     try {
       this.update({message: t('connecting')});
-      const {endpoints} = await loadBridges();
-      this.checkpoint();
+      this.startConnecting(); // already under way when the text was recognised here
       try {
-        this.conn = await connectFirst(endpoints);
+        this.conn = await this.early!;
       } catch (e) {
         this.machine.dispatch('NoBridge', {message: noBridgeMessage(e)});
         return;
       }
+      this.checkpoint();
       if (this.terminal()) {
         return;
       }
       this.update({showProgress: this.conn.settings.showProgress});
-      this.earlyClose = null;
-      this.conn.onClose = reason => {
-        this.earlyClose = reason; // the question has not been sent yet: converse() starts over
-      };
       rememberSettings(this.conn.settings);
       if (waveWasUnknown) {
         // Nothing has been sent yet, so the wave still belongs where the first line will come.

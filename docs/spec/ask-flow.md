@@ -14,8 +14,8 @@
 |---|---|
 | Idle | 質問なし。ここから、ボタンの押下で CheckingPermission へ |
 | CheckingPermission | 権限の確認中 |
-| Recognizing | ノートの場所・ラッソの範囲を読み、端末内の文字認識中 |
-| Preparing | ペン・波線・（設定が on なら）ページの読み取り・ブリッジへの接続・（必要なら）新しいページへの移動 |
+| Recognizing | ノートの場所・ラッソの範囲を読み、端末内の文字認識中。**ブリッジへの接続を、認識と並行して始めてある**（A16 で入る時。待ち時間を隠すため）。接続の結果（切断・失敗）は、ここでは覚えるだけ |
+| Preparing | ペン・波線・（設定が on なら）ページの読み取り・ブリッジへの接続の完了を待つ（Recognizing で始めてある。診断の直接送信は、ここで始める）・（必要なら）新しいページへの移動 |
 | Streaming | `ask` を送り、`line` を受けて書いている |
 | Reconnecting | 完了前に接続が切れ、再接続を試している（試行回数 n は 0〜3。画面に「再接続中 (n/3)」） |
 | Draining | `done` を受け取った。書き込みの列に残った行を書き切るところ |
@@ -72,7 +72,7 @@
 |---|---|---|---|---|---|---|---|
 | **Idle** | —b | —b | —b | —b | —b | —b | —b |
 | **CheckingPermission** | A4→Failed | —d | —d | —d | —d | —e | —e |
-| **Recognizing** | A4→Failed | ×f | —d | —d | —d | —e | —e |
+| **Recognizing** | A4→Failed | ×f | —d | —d | ×A19 | —e | —e |
 | **Preparing** | A4→Failed | A12→Failed | A6 | A16→Streaming | A4→Failed | —e | —e |
 | **Streaming** | A12→Failed | A12→Failed | —d | —d | —d | A15 | A18 |
 | **Reconnecting** | A12→Failed | A12→Failed | —d | —d | —d | —i | —i |
@@ -85,7 +85,7 @@
 |---|---|---|---|---|---|---|---|
 | **Idle** | —b | —b | —b | —b | —b | —b | —b |
 | **CheckingPermission** | —e | —e | —e | —e | —k | —k | —e |
-| **Recognizing** | —e | —e | —e | —e | —k | —k | —e |
+| **Recognizing** | —e | —e | —e | ×A19 | —k | —k | —e |
 | **Preparing** | —e | —e | —e | A9b→Reconnecting | —k | —k | —e |
 | **Streaming** | A7→Failed | A8→Draining | A4→Failed | A9→Reconnecting | —k | —k | A9→Reconnecting |
 | **Reconnecting** | —i | —i | —i | —i | A16→Streaming | A9→Reconnecting [more] / A4→Failed [spent] | —i |
@@ -114,7 +114,7 @@
 | A2 | **二重押下への反応**: 新しい質問は始めない。設定 `busyNotice`（既定オン）がオンなら短い通知を出す。`ask.pressedWhileBusy` を記録 | ✅ | `askController` |
 | A3 | 取消: 接続を閉じ、ID があればブリッジへ `cancel`。待っているものを解決。**書いた分は残す（巻き戻さない）** | ✅ | `askFlow` cancel 系 |
 | A4 | 失敗: 理由を記録し、利用者に伝える（小さなダイアログ。出せなければパネル）。接続を閉じる | ✅ | `askController`、`askFlow` |
-| A5 | 認識結果なし: 「文字として読み取れない内容です」を伝える | ✅ | `askController` |
+| A5 | 認識結果なし: 「文字として読み取れない内容です」を伝える。**始めてある接続を閉じる** | ✅ | `askController`、`askFlow`（early connection） |
 | A6 | 空き領域の判定の失敗は、記録して続行（空き領域なしで書く） | ✅ | `sdkSafety` |
 | A7 | 異常なフレーム: ブリッジへ `cancel` を送り、失敗にする（理由つき） | ✅ | `frames.test`、`askMachine` |
 | A8 | `done` を受けた: 無音の監視を止め、書き込みの列が空になったら `Drained` を出す | ✅ | `askFlow` |
@@ -128,6 +128,7 @@
 | A16 | 次の段階へ進む（状態の移動だけ。やることは呼び出し側の手順が続ける） | ✅ | `askMachine` |
 | A17 | 完了: 完了を伝え、待っているものを解決 | ✅ | `askFlow` |
 | A18 | 生存通知または状態の通知: 「考え中」の表示を更新。（どのフレームも、無音の監視を延ばし、再接続の回数を 0 に戻す） | ✅ | `askFlow` |
+| A19 | **認識と並行して始めた接続の出来事を覚える**（質問はまだ送っていない）。切断は `earlyClose` に覚え、Preparing に進んだあと、質問を送る前に A9b で作り直す。失敗は覚えておき、Preparing で待ったときに `NoBridge`（A4）にする。**ここでは失敗にも再接続にもしない**（認識が空なら、接続は要らない）。取消・失敗・認識なしで終わるときは、できた接続も、これからできる接続も閉じる | ✅ | `askFlow`（early connection） |
 
 ## 注
 - a: 取り消す対象がない／すでに終わっている。
@@ -155,3 +156,4 @@
 - 2026-11-07: 進行のイベント（Granted / Recognized / Asked / Resumed / Drained）と Status・SoftFailed・ResumeFailed を、表に加えた。以前の表は、異常のイベントだけで、正常に進む遷移がなかった。終了状態での、遅れた結果のイベント（Refused / NoAnswer / NoteChanged など）は「起こりえない」ではなく「無視」に直した（取消のあとにも、実行中の処理は結果を返す）。
 - 再接続を最大 3 回・成功で 0 に戻す。二重押下は反応を返す（設定で通知を切り替え）。無音は接続の死活（端末）と AI の無応答（ブリッジ）に分けた。
 
+- 2026-11-29: 接続を、認識と並行して始める（Granted のとき）。実測で、認識の終わりから接続の確立まで中央値 0.66 秒（最大 1.95 秒）を待っていた。Recognizing の Closed・NoBridge は「覚えるだけ」（A19）。

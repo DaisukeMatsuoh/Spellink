@@ -62,6 +62,7 @@ export const ASK_ACTIONS = [
   'A16',
   'A17',
   'A18',
+  'A19',
 ] as const;
 export type AskAction = (typeof ASK_ACTIONS)[number];
 
@@ -133,13 +134,13 @@ export const ASK_TABLE: Table<AskState, AskEvent, AskAction> = {
     NoteChanged: {k: 'ignore', note: 'f'},
     SoftFailed: {k: 'never', note: 'd'},
     Asked: {k: 'never', note: 'd'},
-    NoBridge: {k: 'never', note: 'd'},
+    NoBridge: {k: 'ignore', action: 'A19'},
     Line: {k: 'never', note: 'e'},
     Status: {k: 'never', note: 'e'},
     BadFrame: {k: 'never', note: 'e'},
     DoneFrame: {k: 'never', note: 'e'},
     ErrorFrame: {k: 'never', note: 'e'},
-    Closed: {k: 'never', note: 'e'},
+    Closed: {k: 'ignore', action: 'A19'},
     Resumed: {k: 'never', note: 'k'},
     ResumeFailed: {k: 'never', note: 'k'},
     Quiet: {k: 'never', note: 'e'},

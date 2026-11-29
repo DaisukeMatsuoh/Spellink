@@ -170,6 +170,23 @@ export class AskFlow {
    * or two and the connection has nothing to wait for. `answer()` takes it up.
    */
   private early: Promise<BridgeConnection> | null = null;
+  /**
+   * When each step toward the first stroke happened (ms since the epoch). The goal of the speed
+   * work is the time from the press to the first stroke of the answer (ADR 0003, addendum
+   * 2026-11-29); `ask.timeline` reports the steps once, when that stroke has been written.
+   */
+  private marks: Partial<
+    Record<
+      | 'pressed'
+      | 'recognized'
+      | 'connected'
+      | 'asked'
+      | 'writing'
+      | 'firstLine'
+      | 'firstStroke',
+      number
+    >
+  > = {};
   private settle: {resolve: () => void; reject: (e: Error) => void} | null =
     null;
 
@@ -216,6 +233,7 @@ export class AskFlow {
   /** What a panel shows; the last state also says whether the question is over. */
   async run(): Promise<void> {
     this.begin({message: t('permissions'), finished: false});
+    this.mark('pressed');
     try {
       this.machine.dispatch('Pressed'); // Idle → CheckingPermission
       const missing = await ensurePermissions();
@@ -240,6 +258,7 @@ export class AskFlow {
         return;
       }
       this.update({question});
+      this.mark('recognized');
       this.machine.dispatch('Recognized'); // Recognizing → Preparing
       await call('setLassoBoxState', () =>
         PluginCommAPI.setLassoBoxState(LASSO_REMOVE),
@@ -273,6 +292,8 @@ export class AskFlow {
     selection?: Box,
   ): Promise<void> {
     this.begin({message: '', question, finished: false});
+    this.mark('pressed');
+    this.mark('recognized');
     this.machine.state = 'Preparing';
     try {
       await this.answer(question, layout, ctx, selection);
@@ -421,6 +442,9 @@ export class AskFlow {
         if ((arg as StatusFrame).stage === 'thinking') {
           this.update({message: t('thinking')});
         }
+        if ((arg as StatusFrame).stage === 'writing') {
+          this.mark('writing');
+        }
       },
       A19: arg =>
         trace('ask.earlyConnection', {
@@ -441,6 +465,30 @@ export class AskFlow {
   }
 
   // ------------------------------------------------------------------ Preparing: getting ready
+
+  /** Notes when a step happened, the first time only. */
+  private mark(step: keyof AskFlow['marks']): void {
+    this.marks[step] ??= Date.now();
+  }
+
+  /** The steps toward the first stroke as durations (ms); a step that did not happen is left out. */
+  private timeline(): Record<string, number> {
+    const m = this.marks;
+    const span = (from?: number, to?: number): number | undefined =>
+      from !== undefined && to !== undefined ? to - from : undefined;
+    const out: Record<string, number | undefined> = {
+      recognizeMs: span(m.pressed, m.recognized),
+      connectWaitMs: span(m.recognized, m.connected), // what the connection still made us wait
+      toAskMs: span(m.pressed, m.asked),
+      firstOutputMs: span(m.asked, m.writing), // bridge: the AI began to write
+      firstLineMs: span(m.asked, m.firstLine), // bridge: the first whole line arrived
+      writeMs: span(m.firstLine, m.firstStroke), // device: that line's first strokes written
+      totalMs: span(m.pressed, m.firstStroke), // the number that matters
+    };
+    return Object.fromEntries(
+      Object.entries(out).filter(([, v]) => v !== undefined),
+    ) as Record<string, number>;
+  }
 
   /**
    * Starts connecting (once). What happens to the connection while the question is still being
@@ -535,6 +583,7 @@ export class AskFlow {
       if (this.terminal()) {
         return;
       }
+      this.mark('connected');
       this.update({showProgress: this.conn.settings.showProgress});
       rememberSettings(this.conn.settings);
       if (waveWasUnknown) {
@@ -653,6 +702,7 @@ export class AskFlow {
       layout: this.layout,
     });
     this.askSent = true;
+    this.mark('asked');
   }
 
   /**
@@ -861,6 +911,7 @@ export class AskFlow {
   /** A15: queue one line; the first line past the bottom inserts the next page and turns to it. */
   private writeLine(m: LineFrame): void {
     const strokes = m.strokes ?? []; // a line may have no glyphs at all
+    this.mark('firstLine');
     this.writes = this.writes
       .then(async () => {
         await this.wave.stop();
@@ -888,6 +939,10 @@ export class AskFlow {
             part,
             this.pen,
           );
+          if (part.length > 0 && this.marks.firstStroke === undefined) {
+            this.mark('firstStroke');
+            trace('ask.timeline', {d: this.timeline()});
+          }
           this.strokesOnPage[m.page] =
             (this.strokesOnPage[m.page] ?? 0) + part.length;
           if (first && m.page > 0) {

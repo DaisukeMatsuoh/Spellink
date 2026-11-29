@@ -151,6 +151,7 @@
 - 時間切れ: SDK 呼び出しは通常 15 秒、保存・読み取り・ページ挿入・認識は 60 秒、権限ダイアログの待ちは 5 分（`sdk.ts`）。再接続の確立は 5 秒（`connectFirst`）。無音の判定は 15 秒（ブリッジが約 5 秒おきに生存通知を送る）。
 - AI の無応答の時間切れは、ブリッジが持つ（bridge-run.md の R13）。
 - 不明な型のフレームは、記録して読み飛ばす（`frames.ts`）。
+- **最初の一画までの計測**（ADR 0003 の追記）: 押下・認識・接続・`ask` の送信・最初の出力（`status` の `writing`）・最初の行・最初の一画の時刻を覚え、最初の一画を書いた時に `ask.timeline` を 1 回記録する（`recognizeMs`・`connectWaitMs`〔認識のあと、接続がまだ待たせた時間〕・`toAskMs`・`firstOutputMs`・`firstLineMs`〔`ask` から〕・`writeMs`・`totalMs`〔押下から最初の一画。この値で速さを評価する〕）。
 
 ## 履歴
 - 2026-11-07: 進行のイベント（Granted / Recognized / Asked / Resumed / Drained）と Status・SoftFailed・ResumeFailed を、表に加えた。以前の表は、異常のイベントだけで、正常に進む遷移がなかった。終了状態での、遅れた結果のイベント（Refused / NoAnswer / NoteChanged など）は「起こりえない」ではなく「無視」に直した（取消のあとにも、実行中の処理は結果を返す）。

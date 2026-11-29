@@ -1042,6 +1042,24 @@ describe('connecting while the text is recognised (docs/spec/ask-flow.md, A19)',
     expect(c.closed).toBeGreaterThan(0);
   });
 
+  it('reports the steps toward the first stroke once, with the time that matters', async () => {
+    const c = recorded();
+    jest
+      .spyOn(bridge, 'connectFirst')
+      .mockImplementation(async () => c as never);
+    slowRecognition(40, 'hello');
+    await new AskFlow(() => {}).run();
+    const timelines = dumpTrace().filter(e => e.k === 'ask.timeline');
+    expect(timelines).toHaveLength(1);
+    const d = timelines[0].d as Record<string, number>;
+    expect(d.recognizeMs).toBeGreaterThanOrEqual(30);
+    expect(d.connectWaitMs).toBeLessThan(d.recognizeMs); // the connection was ready in the meantime
+    expect(d.totalMs).toBeGreaterThanOrEqual(d.recognizeMs);
+    expect(Object.keys(d)).toEqual(
+      expect.arrayContaining(['toAskMs', 'firstLineMs', 'writeMs', 'totalMs']),
+    );
+  });
+
   it('the connection drops while the text is recognised: it is made again and the question is asked once', async () => {
     const first = recorded();
     const second = recorded();

@@ -654,6 +654,8 @@ export async function writeStrokes(
   userData?: string,
   /** Diagnostics only: leave the elements in the native cache (the caller recycles them). */
   keepInCache = false,
+  /** Layer index to write into; leave out to let the note app choose (the usual case). */
+  layer?: number,
 ): Promise<string[]> {
   const mode = await probeFillMode();
   const elements: Element[] = [];
@@ -691,7 +693,7 @@ export async function writeStrokes(
     }
     const t = Date.now();
     await callChecked('insertPageElements', () =>
-      PluginCommAPI.insertPageElements(elements, page),
+      PluginCommAPI.insertPageElements(elements, page, layer),
     );
     if (timing) {
       timing.insert += Date.now() - t;

@@ -1,0 +1,11 @@
+{
+  "name": "image-size-compat",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lets metro (which calls require('image-size') as a function, the 1.x way) use image-size 2.x, where the 1.x line has unfixed denial-of-service advisories (GHSA-w3rx-r6r6-pgpr and others).",
+  "main": "index.js",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "image-size-v2": "npm:image-size@2.0.3"
+  }
+}

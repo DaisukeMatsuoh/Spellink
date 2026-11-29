@@ -27,9 +27,9 @@
     "@babel/core": "^7.25.2",
     "@babel/preset-env": "^7.25.3",
     "@babel/runtime": "^7.25.0",
-    "@react-native-community/cli": "18.0.1",
-    "@react-native-community/cli-platform-android": "18.0.1",
-    "@react-native-community/cli-platform-ios": "18.0.1",
+    "@react-native-community/cli": "21.0.0",
+    "@react-native-community/cli-platform-android": "21.0.0",
+    "@react-native-community/cli-platform-ios": "21.0.0",
     "@react-native/babel-preset": "0.79.2",
     "@react-native/eslint-config": "0.79.2",
     "@react-native/metro-config": "0.79.2",
@@ -39,6 +39,7 @@
     "@types/react-test-renderer": "^19.0.0",
     "@types/ws": "^8.18.2",
     "eslint": "^8.19.0",
+    "image-size": "file:./tools/image-size-compat",
     "jest": "^29.6.3",
     "jsqr": "1.4.0",
     "prettier": "3.10.1",
@@ -50,5 +51,11 @@
     "node": ">=18"
   },
   "description": "Ask Claude about lassoed handwriting and get the answer written back as handwriting",
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "overrides": {
+    "image-size": "$image-size",
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "11.0.1"
+    }
+  }
 }

@@ -10,13 +10,14 @@ import {MAX_EXTRA_PAGES} from './frames';
 import {flushTrace, setTraceSink, trace} from './trace';
 import {InkDrops, sweepLeftovers, waveNumsOn} from './inkDrops';
 import {loadBridges} from './bridgeConfig';
-import {t} from './i18n';
+import {currentLocale, t} from './i18n';
 import type {BridgeMessage, Lang, LayoutParams, Settings} from './protocol';
 import {
   call,
   currentPen,
   ensurePermissions,
   insertPageAfter,
+  isOnPage,
   CallTimeoutError,
   NoteMovedError,
   lassoRect,
@@ -24,6 +25,7 @@ import {
   boxesOf,
   readPage,
   recognizeLasso,
+  releaseElements,
   writeStrokesAt,
   type NoteContext,
 } from './sdk';
@@ -39,19 +41,29 @@ export function describeFailure(e: unknown): string {
   return t('error', {message: (e as Error).message});
 }
 
-/** The settings last read from a bridge; the wave needs them before the first connection. */
-let lastSettings: Settings = {
+const DEFAULT_SETTINGS: Settings = {
   showProgress: false,
   lineTilt: true,
   thinkingAnimation: false,
   avoidOverwriting: false,
   busyNotice: true,
 };
+/**
+ * The settings last read from a bridge; the wave needs them before the first connection. `null`
+ * until a bridge has answered in this run of the plugin (after a restart or a reinstall): the
+ * defaults stand in for them, but they are not what the user chose.
+ */
+let lastSettings: Settings | null = null;
 export function rememberSettings(s: Settings): void {
   lastSettings = s;
 }
+/** For tests: as after a restart of the plugin. */
+export function forgetSettings(): void {
+  lastSettings = null;
+  lastQuestionLang = null;
+}
 export function knownSettings(): Settings {
-  return lastSettings;
+  return lastSettings ?? DEFAULT_SETTINGS;
 }
 
 export interface AskState {
@@ -89,6 +101,14 @@ export function setQuietMsForTests(ms: number): void {
 /** Answers follow the language the question was written in. */
 function questionLang(q: string): Lang {
   return /[぀-ヿ㐀-鿿]/.test(q) ? 'ja' : 'en';
+}
+
+/** The language of the last question asked since the plugin started (for the bridge's `prepare`). */
+let lastQuestionLang: Lang | null = null;
+
+/** What the next question is likely written in: the last one's language, else the screens'. */
+function guessedLang(): Lang {
+  return lastQuestionLang ?? (currentLocale().startsWith('ja') ? 'ja' : 'en');
 }
 
 /**
@@ -154,6 +174,28 @@ export class AskFlow {
   private traceTimer: ReturnType<typeof setInterval> | null = null;
   /** Set when the connection drops after it was made but before the question was sent. */
   private earlyClose: string | null = null;
+  /**
+   * The connection, being made while the text is recognised (A19): the recognition takes a second
+   * or two and the connection has nothing to wait for. `answer()` takes it up.
+   */
+  private early: Promise<BridgeConnection> | null = null;
+  /**
+   * When each step toward the first stroke happened (ms since the epoch). The goal of the speed
+   * work is the time from the press to the first stroke of the answer (ADR 0003, addendum
+   * 2026-11-29); `ask.timeline` reports the steps once, when that stroke has been written.
+   */
+  private marks: Partial<
+    Record<
+      | 'pressed'
+      | 'recognized'
+      | 'connected'
+      | 'asked'
+      | 'writing'
+      | 'firstLine'
+      | 'firstStroke',
+      number
+    >
+  > = {};
   private settle: {resolve: () => void; reject: (e: Error) => void} | null =
     null;
 
@@ -168,6 +210,8 @@ export class AskFlow {
   private written = 0;
   private answerText = '';
   private pagesReady = 1;
+  /** Strokes written per page of the answer (index 0 is the question's page). */
+  private strokesOnPage: number[] = [];
 
   private nextSeq = 0;
   private askSent = false;
@@ -186,42 +230,47 @@ export class AskFlow {
   /** The user pressed the button while this question is running; true = tell them (A2). */
   press(): boolean {
     this.pressedWhileBusy = false;
-    this.machine.dispatch('PRESS');
+    this.machine.dispatch('Pressed');
     return this.pressedWhileBusy;
   }
 
   /** Stops the answer. Always ends the running question, whatever state it is in. */
   cancel(): void {
-    this.machine.dispatch('CANCEL');
+    this.machine.dispatch('CancelRequested');
   }
 
   /** What a panel shows; the last state also says whether the question is over. */
   async run(): Promise<void> {
     this.begin({message: t('permissions'), finished: false});
+    this.mark('pressed');
     try {
-      this.machine.dispatch('PRESS'); // IDLE → PERM
+      this.machine.dispatch('Pressed'); // Idle → CheckingPermission
       const missing = await ensurePermissions();
       this.checkpoint();
       if (missing.length > 0) {
-        this.machine.dispatch('DENIED', {
+        this.machine.dispatch('Denied', {
           message: t('permissionDenied', {list: missing.join(', ')}),
         });
         return;
       }
-      this.machine.dispatch('GRANTED'); // PERM → RECOG
+      this.machine.dispatch('Granted'); // CheckingPermission → Recognizing
       this.update({message: t('recognizing')});
+      this.startConnecting();
       const ctx = await noteContext();
       this.checkpoint();
       const rect = await lassoRect();
       this.checkpoint();
+      const layout = answerLayout(ctx.size, rect);
+      this.prepareAi(layout);
       const question = (await recognizeLasso(ctx.size)).trim();
       this.checkpoint();
       if (!question) {
-        this.machine.dispatch('NOTEXT');
+        this.machine.dispatch('NoText');
         return;
       }
       this.update({question});
-      this.machine.dispatch('RECOGNIZED'); // RECOG → PREP
+      this.mark('recognized');
+      this.machine.dispatch('Recognized'); // Recognizing → Preparing
       await call('setLassoBoxState', () =>
         PluginCommAPI.setLassoBoxState(LASSO_REMOVE),
       );
@@ -237,15 +286,16 @@ export class AskFlow {
             bottom: rect.bottom,
           }
         : undefined;
-      await this.answer(question, answerLayout(ctx.size, rect), ctx, selection);
+      await this.answer(question, layout, ctx, selection);
     } catch (e) {
       this.fault(e);
     } finally {
+      this.conn?.close(); // a question that ended before `answer()` (no text, cancelled) still holds one
       this.conclude();
     }
   }
 
-  /** Same as `run` but with a known question and position (used by diagnostics). Starts at PREP. */
+  /** Same as `run` but with a known question and position (used by diagnostics). Starts at Preparing. */
   async runWithQuestion(
     question: string,
     layout: LayoutParams,
@@ -253,7 +303,9 @@ export class AskFlow {
     selection?: Box,
   ): Promise<void> {
     this.begin({message: '', question, finished: false});
-    this.machine.state = 'PREP';
+    this.mark('pressed');
+    this.mark('recognized');
+    this.machine.state = 'Preparing';
     try {
       await this.answer(question, layout, ctx, selection);
     } catch (e) {
@@ -291,10 +343,10 @@ export class AskFlow {
     }
     const event: AskEvent =
       e instanceof NoteMovedError
-        ? 'MOVED'
+        ? 'NoteChanged'
         : e instanceof CallTimeoutError
-          ? 'SILENT'
-          : 'REFUSED';
+          ? 'NoAnswer'
+          : 'Refused';
     this.machine.dispatch(event, e);
   }
 
@@ -372,7 +424,7 @@ export class AskFlow {
         this.doneFrame = arg as DoneFrame;
         this.stopQuiet();
         this.writes.then(
-          () => this.machine.dispatch('DRAINED'),
+          () => this.machine.dispatch('Drained'),
           e => this.fault(e),
         );
       },
@@ -401,7 +453,14 @@ export class AskFlow {
         if ((arg as StatusFrame).stage === 'thinking') {
           this.update({message: t('thinking')});
         }
+        if ((arg as StatusFrame).stage === 'writing') {
+          this.mark('writing');
+        }
       },
+      A19: arg =>
+        trace('ask.earlyConnection', {
+          err: (arg as Error | string)?.toString(),
+        }),
     };
   }
 
@@ -416,7 +475,87 @@ export class AskFlow {
     }
   }
 
-  // ------------------------------------------------------------------ PREP: getting ready
+  // ------------------------------------------------------------------ Preparing: getting ready
+
+  /**
+   * Tells the bridge a question is coming, once the connection is there and while the text is
+   * still being recognised, so that it can start the AI meanwhile (docs/spec/ai-warm.md). Only
+   * advice: it is not answered, and a connection that cannot take it needs no other care (the
+   * question is asked, or the failure is handled, as always).
+   */
+  private prepareAi(layout: LayoutParams): void {
+    this.early?.then(
+      c => {
+        if (this.machine.state !== 'Recognizing' || c !== this.conn) {
+          return; // the text is known already (the ask follows at once), or the question is over
+        }
+        try {
+          c.send({type: 'prepare', lang: guessedLang(), layout});
+        } catch {
+          // closed meanwhile: the early close is remembered by A19; nothing to add
+        }
+      },
+      () => {}, // the failure is taken up by answer()
+    );
+  }
+
+  /** Notes when a step happened, the first time only. */
+  private mark(step: keyof AskFlow['marks']): void {
+    this.marks[step] ??= Date.now();
+  }
+
+  /** The steps toward the first stroke as durations (ms); a step that did not happen is left out. */
+  private timeline(): Record<string, number> {
+    const m = this.marks;
+    const span = (from?: number, to?: number): number | undefined =>
+      from !== undefined && to !== undefined ? to - from : undefined;
+    const out: Record<string, number | undefined> = {
+      recognizeMs: span(m.pressed, m.recognized),
+      connectWaitMs: span(m.recognized, m.connected), // what the connection still made us wait
+      toAskMs: span(m.pressed, m.asked),
+      firstOutputMs: span(m.asked, m.writing), // bridge: the AI began to write
+      firstLineMs: span(m.asked, m.firstLine), // bridge: the first whole line arrived
+      writeMs: span(m.firstLine, m.firstStroke), // device: that line's first strokes written
+      totalMs: span(m.pressed, m.firstStroke), // the number that matters
+    };
+    return Object.fromEntries(
+      Object.entries(out).filter(([, v]) => v !== undefined),
+    ) as Record<string, number>;
+  }
+
+  /**
+   * Starts connecting (once). What happens to the connection while the question is still being
+   * recognised is only remembered (A19): a close before the question is sent is made good by
+   * `converse()`, a failure is taken up by `answer()`, and a question that has already ended
+   * (cancelled, no text, failed) closes the connection when it arrives.
+   */
+  private startConnecting(): void {
+    if (this.early) {
+      return;
+    }
+    const made = loadBridges().then(({endpoints}) => connectFirst(endpoints));
+    this.early = made;
+    made.then(
+      c => {
+        if (this.terminal()) {
+          c.close();
+          return;
+        }
+        this.conn = c;
+        c.onClose = reason => {
+          this.earlyClose = reason; // nothing was sent yet: converse() starts over
+          if (this.machine.state === 'Recognizing') {
+            this.machine.dispatch('Closed', reason);
+          }
+        };
+      },
+      e => {
+        if (this.machine.state === 'Recognizing') {
+          this.machine.dispatch('NoBridge', e);
+        }
+      },
+    );
+  }
 
   private async answer(
     question: string,
@@ -456,6 +595,7 @@ export class AskFlow {
       await sweepLeftovers(this.note.filePath, this.note.page, stale);
       this.checkpoint();
     }
+    const waveWasUnknown = !lastSettings;
     this.wave = this.startWave();
     const scan = snapshot
       ? boxesOf(snapshot, SCAN_BUDGET_MS).catch(e =>
@@ -465,23 +605,24 @@ export class AskFlow {
 
     try {
       this.update({message: t('connecting')});
-      const {endpoints} = await loadBridges();
-      this.checkpoint();
+      this.startConnecting(); // already under way when the text was recognised here
       try {
-        this.conn = await connectFirst(endpoints);
+        this.conn = await this.early!;
       } catch (e) {
-        this.machine.dispatch('NOBRIDGE', {message: noBridgeMessage(e)});
+        this.machine.dispatch('NoBridge', {message: noBridgeMessage(e)});
         return;
       }
+      this.checkpoint();
       if (this.terminal()) {
         return;
       }
+      this.mark('connected');
       this.update({showProgress: this.conn.settings.showProgress});
-      this.earlyClose = null;
-      this.conn.onClose = reason => {
-        this.earlyClose = reason; // the question has not been sent yet: converse() starts over
-      };
       rememberSettings(this.conn.settings);
+      if (waveWasUnknown) {
+        // Nothing has been sent yet, so the wave still belongs where the first line will come.
+        this.wave = this.startWave();
+      }
       // Everything from here on is also reported to the bridge, so a failure on the device can
       // be read afterwards on the computer.
       const connection = this.conn;
@@ -511,6 +652,8 @@ export class AskFlow {
         }
       }
       await this.converse();
+      await this.wave.stop(); // its strokes are not ours to count, and not to be read around
+      await this.verifyNewPages();
     } catch (e) {
       trace('ask.failed', {err: (e as Error).message});
       throw e;
@@ -527,14 +670,14 @@ export class AskFlow {
   }
 
   /**
-   * Reading the page is nice to have: a failure is an event the table handles (SOFTFAIL: go on
+   * Reading the page is nice to have: a failure is an event the table handles (SoftFailed: go on
    * without it). A note app that does not answer at all is not soft: it ends the answer.
    */
   private softFail<T>(e: unknown, fallback: T): T {
     if (e instanceof CallTimeoutError) {
       throw e;
     }
-    this.machine.dispatch('SOFTFAIL', e);
+    this.machine.dispatch('SoftFailed', e);
     return fallback;
   }
 
@@ -554,7 +697,10 @@ export class AskFlow {
   /** A wavy line drawn where the answer will appear until its first line arrives. */
   private startWave(): {stop: () => Promise<void>} {
     // The settings come from the bridge, which we are not connected to yet: use the ones seen last.
-    if (this.terminal() || !knownSettings().thinkingAnimation) {
+    // None seen yet (the first question since the plugin started): whether to draw is not ours to
+    // guess, since a wave the user turned off would be drawn and erased for nothing. It starts
+    // once the bridge has said (see ask()).
+    if (this.terminal() || !lastSettings || !lastSettings.thinkingAnimation) {
       return {stop: async () => {}};
     }
     const drops = new InkDrops(
@@ -571,7 +717,7 @@ export class AskFlow {
     return {stop: () => (stopped ??= drops.stop())};
   }
 
-  // ------------------------------------------------------------------ STREAM: the answer
+  // ------------------------------------------------------------------ Streaming: the answer
 
   private newId(): string {
     return `${Date.now().toString(36)}-${Math.random()
@@ -589,6 +735,8 @@ export class AskFlow {
       layout: this.layout,
     });
     this.askSent = true;
+    lastQuestionLang = questionLang(this.question);
+    this.mark('asked');
   }
 
   /**
@@ -607,16 +755,16 @@ export class AskFlow {
       this.attach(conn);
       if (this.earlyClose) {
         // It dropped between connecting and asking: connect again and ask (nothing was sent yet).
-        this.machine.dispatch('CLOSE', this.earlyClose);
+        this.machine.dispatch('Closed', this.earlyClose);
         return;
       }
       try {
         this.sendAsk(conn);
       } catch (e) {
-        this.machine.dispatch('CLOSE', (e as Error).message);
+        this.machine.dispatch('Closed', (e as Error).message);
         return;
       }
-      this.machine.dispatch('ASKED'); // PREP → STREAM
+      this.machine.dispatch('Asked'); // Preparing → Streaming
       this.armQuiet();
     }).finally(() => {
       this.stopQuiet();
@@ -628,10 +776,10 @@ export class AskFlow {
     c.onClose = reason => {
       // A close of a connection we already replaced is not news.
       if (c === this.conn) {
-        this.machine.dispatch('CLOSE', reason);
+        this.machine.dispatch('Closed', reason);
       }
     };
-    c.onBad = reason => this.machine.dispatch('BAD', reason);
+    c.onBad = reason => this.machine.dispatch('BadFrame', reason);
     c.onMessage = m => this.receive(m);
   }
 
@@ -647,7 +795,7 @@ export class AskFlow {
     if ('seq' in m && typeof m.seq === 'number') {
       if (m.seq < this.nextSeq) {
         this.machine.dispatch(
-          'DONE' === m.type.toUpperCase() ? 'DONE' : 'LATE',
+          'DONE' === m.type.toUpperCase() ? 'DoneFrame' : 'Late',
           m,
         );
         return;
@@ -656,28 +804,28 @@ export class AskFlow {
     }
     switch (m.type) {
       case 'status':
-        this.machine.dispatch('STATUS', m);
+        this.machine.dispatch('Status', m);
         break;
       case 'line':
-        this.machine.dispatch('LINE', m);
+        this.machine.dispatch('Line', m);
         break;
       case 'done':
-        this.machine.dispatch('DONE', m);
+        this.machine.dispatch('DoneFrame', m);
         break;
       case 'error':
-        this.machine.dispatch('ERR', new Error(m.message));
+        this.machine.dispatch('ErrorFrame', new Error(m.message));
         break;
     }
   }
 
   // No traffic at all from the bridge for quietMs means the connection is dead although the
-  // socket looks open (the bridge sends keep-alives while it works). Only watched while STREAM.
+  // socket looks open (the bridge sends keep-alives while it works). Only watched while Streaming.
   private armQuiet(): void {
     this.stopQuiet();
-    if (this.machine.state === 'STREAM') {
+    if (this.machine.state === 'Streaming') {
       this.quiet = setTimeout(() => {
         trace('ask.quiet', {d: {ms: quietMs}});
-        this.machine.dispatch('QUIET', 'no traffic');
+        this.machine.dispatch('Quiet', 'no traffic');
       }, quietMs);
     }
   }
@@ -690,7 +838,7 @@ export class AskFlow {
   }
 
   /**
-   * The connection dropped before the answer was complete (state RESUME). Up to MAX_RECONNECTS
+   * The connection dropped before the answer was complete (state Reconnecting). Up to MAX_RECONNECTS
    * attempts in a row, each waiting at most for the connection to be made; hearing from the bridge
    * again resets the count. The bridge keeps numbered frames, so we ask only for the ones after
    * the last we handled (ADR 0013) — or, if it never got the question, ask again.
@@ -709,7 +857,7 @@ export class AskFlow {
       dead.close();
     }
     try {
-      while (this.machine.state === 'RESUME') {
+      while (this.machine.state === 'Reconnecting') {
         this.streak++;
         this.update({
           message: t('reconnecting', {n: this.streak, max: MAX_RECONNECTS}),
@@ -739,12 +887,12 @@ export class AskFlow {
           } else {
             this.sendAsk(c);
           }
-          this.machine.dispatch('RESUMED'); // RESUME → STREAM
+          this.machine.dispatch('Resumed'); // Reconnecting → Streaming
           this.armQuiet();
           return;
         } catch {
           this.machine.dispatch(
-            'RESUME_NG',
+            'ResumeFailed',
             reason,
             this.streak < MAX_RECONNECTS ? 'more' : 'spent',
           );
@@ -757,9 +905,47 @@ export class AskFlow {
 
   // ------------------------------------------------------------------ writing the lines
 
+  /** Diagnostic: is the page we turned to still the one on screen? (never fails the answer) */
+  private async traceViewing(page: number): Promise<void> {
+    try {
+      const on = await isOnPage(this.note.filePath, this.note.page + page);
+      trace('ask.viewing', {d: {page: this.note.page + page, onPage: on}});
+    } catch (e) {
+      trace('ask.viewing.failed', {err: (e as Error).message});
+    }
+  }
+
+  /**
+   * Diagnostic, after the answer: every page we added should hold exactly the strokes we wrote
+   * on it. A page with fewer lost some after they were accepted (seen on a device: the first
+   * line of the page after a page turn). Only reads; a failure here is recorded, not shown.
+   */
+  private async verifyNewPages(): Promise<void> {
+    for (let page = 1; page < this.strokesOnPage.length; page++) {
+      const wrote = this.strokesOnPage[page] ?? 0;
+      if (wrote === 0 || this.stopWrites) {
+        continue;
+      }
+      try {
+        const elements = await readPage(
+          this.note.filePath,
+          this.note.page + page,
+        );
+        const found = elements.filter(e => e.type === 0).length;
+        releaseElements(elements);
+        trace('ask.verify', {
+          d: {page: this.note.page + page, wrote, found, lost: wrote - found},
+        });
+      } catch (e) {
+        trace('ask.verify.failed', {err: (e as Error).message});
+      }
+    }
+  }
+
   /** A15: queue one line; the first line past the bottom inserts the next page and turns to it. */
   private writeLine(m: LineFrame): void {
     const strokes = m.strokes ?? []; // a line may have no glyphs at all
+    this.mark('firstLine');
     this.writes = this.writes
       .then(async () => {
         await this.wave.stop();
@@ -779,12 +965,23 @@ export class AskFlow {
           if (this.stopWrites || this.terminal()) {
             return;
           }
+          const part = strokes.slice(i, i + STROKES_PER_STEP);
+          const first = (this.strokesOnPage[m.page] ?? 0) === 0;
           await writeStrokesAt(
             this.note.filePath,
             this.note.page + m.page,
-            strokes.slice(i, i + STROKES_PER_STEP),
+            part,
             this.pen,
           );
+          if (part.length > 0 && this.marks.firstStroke === undefined) {
+            this.mark('firstStroke');
+            trace('ask.timeline', {d: this.timeline()});
+          }
+          this.strokesOnPage[m.page] =
+            (this.strokesOnPage[m.page] ?? 0) + part.length;
+          if (first && m.page > 0) {
+            await this.traceViewing(m.page); // the first strokes of a page we turned to
+          }
         }
         this.written++;
         this.answerText += m.text;

@@ -24,9 +24,9 @@
     "sn-plugin-lib": "^0.2.3"
   },
   "devDependencies": {
-    "@babel/core": "^7.25.2",
-    "@babel/preset-env": "^7.25.3",
-    "@babel/runtime": "^7.25.0",
+    "@babel/core": "^7.29.17",
+    "@babel/preset-env": "^7.29.17",
+    "@babel/runtime": "^7.29.17",
     "@react-native-community/cli": "21.0.0",
     "@react-native-community/cli-platform-android": "21.0.0",
     "@react-native-community/cli-platform-ios": "21.0.0",
@@ -42,10 +42,10 @@
     "image-size": "file:./tools/image-size-compat",
     "jest": "^29.6.3",
     "jsqr": "1.4.0",
-    "prettier": "3.10.1",
+    "prettier": "3.10.2",
     "react-test-renderer": "19.0.0",
     "typescript": "5.0.4",
-    "ws": "^8.23.0"
+    "ws": "^8.23.1"
   },
   "engines": {
     "node": ">=18"

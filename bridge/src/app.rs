@@ -263,13 +263,27 @@ pub async fn serve() -> Result<(), String> {
     // control connections, reading the same history store as the lasso ask
     // flow. Permissions start empty (all Off) until the plugin sends its
     // permitted-note list — that sync is a later slice — so live MCP calls
-    // fail as `not_permitted` until then. No MCP token hash is sent yet: the
-    // Bridge App token-issuing screen is a later slice, and no new secret is
-    // added to the config here.
+    // fail as `not_permitted` until then.
     let muse_write: McpService = Arc::new(Mutex::new(MuseWriteService::new({
         let history: Arc<dyn NoteHistory> = notes.clone();
         history
     })));
+    // The Bridge App MCP token screen (ADR 0025 §3): the token the owner
+    // issued, if any, and the channel the relay connections watch for its
+    // hash, so an issued, rotated or revoked token reaches the relay while
+    // the bridge is running. The token itself stays in its 0600 file and
+    // is never logged.
+    let token_store = crate::mcptoken::TokenStore::new(store.mcp_token_file());
+    let initial_token = match token_store.load() {
+        Ok(t) => t,
+        Err(e) => {
+            log(&format!("mcp token: {e}; no token until one is issued"));
+            None
+        }
+    };
+    let initial_hash = initial_token.as_deref().map(crate::relmcp::mcp_token_hash);
+    let (hash_tx, _hash_rx) = tokio::sync::watch::channel(initial_hash);
+    let mcp = crate::mcptoken::mcp_admin(muse_write.clone(), token_store, initial_token, hash_tx.clone());
     let shared = Arc::new(Mutex::new(loaded));
     let (cfg_for_settings, store_for_settings, log_for_settings) = (shared.clone(), store.clone(), log.clone());
     let (cfg_for_set, store_for_set) = (shared.clone(), store.clone());
@@ -345,7 +359,7 @@ pub async fn serve() -> Result<(), String> {
         sync_rooms(rooms, &registry, &deps_cell);
     }
     let admin =
-        AdminDeps { devices: registry, token: admin_token, package: package_builder(cfg_arc.clone()), status: Some(status_func(cfg_arc.clone(), ai.name())), ai: Some(ai_admin(shared.clone(), store.clone(), &cfg_arc)) };
+        AdminDeps { devices: registry, token: admin_token, package: package_builder(cfg_arc.clone()), status: Some(status_func(cfg_arc.clone(), ai.name())), ai: Some(ai_admin(shared.clone(), store.clone(), &cfg_arc)), mcp: Some(mcp) };
     let (pages, problems) = ui::pages();
     for p in problems {
         log(&p);
@@ -370,7 +384,7 @@ pub async fn serve() -> Result<(), String> {
             })
         };
         for relay in cfg.relays() {
-            tokio::spawn(connector::connect_with_mcp(cancel.clone(), relay, cfg.token.clone(), serve_fn.clone(), log.clone(), muse_write.clone(), None));
+            tokio::spawn(connector::connect_with_mcp(cancel.clone(), relay, cfg.token.clone(), serve_fn.clone(), log.clone(), muse_write.clone(), Some(hash_tx.clone())));
         }
     }
     if let (Some(identity), Some(l)) = (lan_identity, cfg.lan.clone()) {

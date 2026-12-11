@@ -200,6 +200,13 @@ pub fn mcp_token_frame(token_hash: &str) -> String {
     format!("{{\"type\":\"mcp_token\",\"token_hash\":\"{token_hash}\"}}")
 }
 
+/// The frame a bridge sends to take an MCP token hash back: the relay drops
+/// that hash, so the old token stops working without waiting for a
+/// reconnect. The token itself never travels in this frame.
+pub fn mcp_token_revoke_frame(token_hash: &str) -> String {
+    format!("{{\"type\":\"mcp_token_revoke\",\"token_hash\":\"{token_hash}\"}}")
+}
+
 /// The frame the relay sends to the bridge for one tool call:
 /// `{"type":"mcp","id":<call_id>,"tool":<name>,"arguments":{...}}`.
 pub fn build_mcp_frame(call_id: &str, tool: &str, arguments: &Value) -> String {
@@ -816,6 +823,11 @@ mod tests {
         assert!(parse_mcp_result(r#"{"type":"session","id":"abc123"}"#).is_none());
         let reg = mcp_token_frame(&mcp_token_hash("tok"));
         assert!(reg.contains("mcp_token") && !reg.contains("tok\""), "{reg}");
+        let rev = mcp_token_revoke_frame(&mcp_token_hash("tok"));
+        let v: Value = serde_json::from_str(&rev).unwrap();
+        assert_eq!(v["type"], "mcp_token_revoke");
+        assert_eq!(v["token_hash"], mcp_token_hash("tok"));
+        assert!(!rev.contains("\"tok\""), "the revoke frame carries the hash, never the token: {rev}");
     }
 
     // -- dispatch ---------------------------------------------------------------

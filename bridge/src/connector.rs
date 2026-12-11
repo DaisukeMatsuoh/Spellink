@@ -2,7 +2,7 @@
 //! serve every plugin session it announces.
 
 use crate::musewrite::MuseWriteService;
-use crate::relmcp::{handle_mcp_control, mcp_token_frame};
+use crate::relmcp::{handle_mcp_control, mcp_token_frame, mcp_token_revoke_frame};
 use crate::relay::{ACCEPT_PATH, BRIDGE_PATH, CLIENT_PATH, room_id};
 use crate::server::LogFn;
 use crate::server::transport::Transport;
@@ -12,6 +12,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
@@ -42,11 +43,12 @@ pub async fn connect(cancel: CancellationToken, relay_base: String, token: Strin
 
 /// Like `connect`, but the bridge also answers MCP tool calls arriving over
 /// the control connection (`{"type":"mcp",...}` -> `{"type":"mcp_result",...}`).
-/// `mcp_token_hash` is the hash of the bridge's MCP token, if the Bridge App
-/// has issued one: it is sent once per control connection so the relay can
-/// bind the hash to this room. `None` until the token-issuing screen exists
-/// (a later slice) — the dispatch path is wired, the registration is not yet
-/// sent, so no MCP call can reach the bridge until then.
+/// `mcp_token_hash` is the channel the Bridge App's token screen sends the
+/// current MCP token hash on (`None` when no token was issued, or when the
+/// bridge has no relay MCP screen): the hash is sent once per control
+/// connection, and again whenever it changes, so an issued, rotated or
+/// revoked token reaches the relay without waiting for a reconnect. The
+/// token itself never travels here — only its hash.
 pub async fn connect_with_mcp(
     cancel: CancellationToken,
     relay_base: String,
@@ -54,7 +56,7 @@ pub async fn connect_with_mcp(
     serve: ServeFn,
     log: LogFn,
     mcp: McpService,
-    mcp_token_hash: Option<String>,
+    mcp_token_hash: Option<watch::Sender<Option<String>>>,
 ) {
     connect_room_with_mcp(cancel, relay_base, room_id(&token), serve, log, Some(mcp), mcp_token_hash).await;
 }
@@ -72,13 +74,16 @@ pub async fn connect_room_with_mcp(
     serve: ServeFn,
     log: LogFn,
     mcp: Option<McpService>,
-    mcp_token_hash: Option<String>,
+    mcp_token_hash: Option<watch::Sender<Option<String>>>,
 ) {
     let base = relay_base.trim_end_matches('/').to_string();
     let mut backoff = Duration::from_secs(1);
     while !cancel.is_cancelled() {
         let started = Instant::now();
-        let err = connect_once(&cancel, &base, &room, &serve, &log, mcp.as_ref(), mcp_token_hash.as_deref()).await;
+        // A fresh subscription per attempt, so a reconnect re-reads the
+        // current hash (an issued token is not lost to a dropped connection).
+        let hash_rx = mcp_token_hash.as_ref().map(|tx| tx.subscribe());
+        let err = connect_once(&cancel, &base, &room, &serve, &log, mcp.as_ref(), hash_rx).await;
         if cancel.is_cancelled() {
             return;
         }
@@ -101,7 +106,7 @@ async fn connect_once(
     serve: &ServeFn,
     log: &LogFn,
     mcp: Option<&McpService>,
-    mcp_token_hash: Option<&str>,
+    mut hash_rx: Option<watch::Receiver<Option<String>>>,
 ) -> String {
     let url = format!("{base}{BRIDGE_PATH}?room={room}");
     let mut ws = tokio::select! {
@@ -115,7 +120,8 @@ async fn connect_once(
     // Register this bridge's MCP token hash for the room, when one exists, so
     // the relay can bind MCP calls to this room (ADR 0025 §3). The token
     // itself never travels here — only its hash.
-    if let Some(hash) = mcp_token_hash {
+    let mut registered: Option<String> = hash_rx.as_ref().and_then(|rx| rx.borrow().clone());
+    if let Some(hash) = &registered {
         if ws.send(Message::Text(mcp_token_frame(hash).into())).await.is_err() {
             return "the relay closed the connection".into();
         }
@@ -127,6 +133,42 @@ async fn connect_once(
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return "cancelled".into(),
+            // The Bridge App issued, rotated or revoked the token: the old
+            // hash is revoked first, so the old token stops working at
+            // once, then the new one is registered (either may be absent).
+            // The token itself never travels here — only its hash.
+            open = async {
+                match &mut hash_rx {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => {
+                        futures_util::future::pending::<()>().await;
+                        true
+                    }
+                }
+            } => {
+                if !open {
+                    // The sender is gone with the bridge itself; stop
+                    // watching, the cancel token ends this loop.
+                    hash_rx = None;
+                    continue;
+                }
+                let Some(rx) = &mut hash_rx else { continue };
+                let next = rx.borrow_and_update().clone();
+                if next == registered {
+                    continue;
+                }
+                if let Some(old) = &registered {
+                    if ws.send(Message::Text(mcp_token_revoke_frame(old).into())).await.is_err() {
+                        return "the relay closed the connection".into();
+                    }
+                }
+                if let Some(new) = &next {
+                    if ws.send(Message::Text(mcp_token_frame(new).into())).await.is_err() {
+                        return "the relay closed the connection".into();
+                    }
+                }
+                registered = next;
+            }
             _ = ping.tick() => {
                 if last_heard.elapsed() > PING_INTERVAL * 2 + Duration::from_secs(10) {
                     return "the relay went silent".into();

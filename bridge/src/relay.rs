@@ -371,6 +371,17 @@ impl Relay {
         self.0.mcp_tokens.lock().unwrap().get(token_hash).cloned()
     }
 
+    /// Drops an MCP token hash, so the old token stops working at once (the
+    /// bridge sends this when its token is rotated or revoked). Only the
+    /// room the hash belongs to may drop it: a hash bound to another room
+    /// is left alone.
+    pub fn revoke_mcp_token_hash(&self, token_hash: &str, room: &str) {
+        let mut tokens = self.0.mcp_tokens.lock().unwrap();
+        if tokens.get(token_hash).is_some_and(|r| r == room) {
+            tokens.remove(token_hash);
+        }
+    }
+
     /// The gateway's bridge: forwards one tool call over the room's control
     /// connection and waits for the bridge's answer (R2/R4–R7). The relay
     /// holds no queue: an offline bridge, or one that does not answer within
@@ -537,6 +548,11 @@ impl Relay {
                                 Some("mcp_token") => {
                                     if let Some(h) = v["token_hash"].as_str() {
                                         self.register_mcp_token_hash(h, &id);
+                                    }
+                                }
+                                Some("mcp_token_revoke") => {
+                                    if let Some(h) = v["token_hash"].as_str() {
+                                        self.revoke_mcp_token_hash(h, &id);
                                     }
                                 }
                                 Some("mcp_result") => {
@@ -904,5 +920,18 @@ mod tests {
         // A malformed hash is not registered.
         relay.register_mcp_token_hash("not-a-hash", &room_id("c"));
         assert_eq!(relay.mcp_room_for_hash("not-a-hash"), None);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_token_hash_stops_working_but_only_for_its_own_room() {
+        let relay = test_relay();
+        let hash = mcp_token_hash("mcp-token");
+        relay.register_mcp_token_hash(&hash, &room_id("bridge-token"));
+        relay.revoke_mcp_token_hash(&hash, &room_id("other"));
+        assert_eq!(relay.mcp_room_for_hash(&hash), Some(room_id("bridge-token")), "another room cannot revoke it");
+        relay.revoke_mcp_token_hash(&hash, &room_id("bridge-token"));
+        assert_eq!(relay.mcp_room_for_hash(&hash), None);
+        relay.revoke_mcp_token_hash(&hash, &room_id("bridge-token")); // revoking twice is harmless
+        assert_eq!(relay.mcp_room_for_hash(&hash), None);
     }
 }

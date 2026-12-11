@@ -490,6 +490,11 @@ impl Store {
     pub fn admin_token_file(&self) -> PathBuf {
         self.dir.join("admin.token")
     }
+    /// Holds the bridge's MCP token (ADR 0025 §3), mode 0600, shown to the
+    /// owner once when it is issued or rotated.
+    pub fn mcp_token_file(&self) -> PathBuf {
+        self.dir.join("mcp.token")
+    }
 
     /// The command line's token, creating it (mode 0600, 32 random bytes) the first time.
     pub fn admin_token(&self) -> Result<String, String> {

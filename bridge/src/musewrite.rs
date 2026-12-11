@@ -285,11 +285,56 @@ impl Default for Permission {
 #[derive(Debug, Default)]
 pub struct PermissionTable {
     notes: HashMap<String, Permission>,
+    /// The Bridge App kill switch ("stop writes from Muse", P2/P6): while on,
+    /// every known note is Suspended, and a grant that arrives meanwhile is
+    /// recorded only, so the note stays Suspended until the switch goes off.
+    kill_switch: bool,
 }
 
 impl PermissionTable {
     pub fn new() -> Self {
         PermissionTable::default()
+    }
+
+    /// Whether the Bridge App kill switch is on.
+    pub fn is_kill_on(&self) -> bool {
+        self.kill_switch
+    }
+
+    /// P2 for every known note: the Bridge App kill switch on.
+    pub fn kill_on_all(&mut self) {
+        self.kill_switch = true;
+        let ids: Vec<String> = self.notes.keys().cloned().collect();
+        for id in ids {
+            self.kill_on(&id);
+        }
+    }
+
+    /// P6 for every known note: the Bridge App kill switch off again.
+    pub fn kill_off_all(&mut self) {
+        self.kill_switch = false;
+        let ids: Vec<String> = self.notes.keys().cloned().collect();
+        for id in ids {
+            self.kill_off(&id);
+        }
+    }
+
+    /// P5 for every known note: the MCP token was rotated, so permission must
+    /// be granted again.
+    pub fn token_rotated_all(&mut self) {
+        let ids: Vec<String> = self.notes.keys().cloned().collect();
+        for id in ids {
+            self.token_rotated(&id);
+        }
+    }
+
+    /// Every note the bridge knows about, with its permission state, sorted by
+    /// note id. What the Bridge App's permitted-note list shows (display
+    /// only — MCP cannot change permission, ADR 0022 T3).
+    pub fn all_notes(&self) -> Vec<(String, PermissionState)> {
+        let mut out: Vec<(String, PermissionState)> = self.notes.iter().map(|(id, p)| (id.clone(), p.state)).collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     pub fn state(&self, note_id: &str) -> PermissionState {
@@ -323,6 +368,14 @@ impl PermissionTable {
         // A grant recorded before the suspension (the note was On when killed) also
         // counts for P6: it was permitted, so KillOff restores it.
         if event == PermissionEvent::KillOn && p.state == PermissionState::On {
+            p.pending_grant = true;
+        }
+        // The Bridge App kill switch (P2/P6): a grant that would turn a note
+        // On while the switch is on stays Suspended, with the grant recorded,
+        // so KillOff can restore it (P1).
+        let mut next = next;
+        if self.kill_switch && next == PermissionState::On {
+            next = PermissionState::Suspended;
             p.pending_grant = true;
         }
         p.state = next;
@@ -576,6 +629,18 @@ impl MuseWriteService {
     /// `list_permitted_notes`: the `On` notes only (P4).
     pub fn list_permitted_notes(&self) -> Vec<String> {
         self.permissions.permitted_notes()
+    }
+
+    /// The notes the Bridge App shows: every note the bridge knows about,
+    /// with its permission state (display only — MCP cannot change
+    /// permission, ADR 0022 T3).
+    pub fn permission_list(&self) -> Vec<(String, PermissionState)> {
+        self.permissions.all_notes()
+    }
+
+    /// Whether the Bridge App kill switch is on (P2).
+    pub fn kill_switch(&self) -> bool {
+        self.permissions.is_kill_on()
     }
 
     /// `read_note`: bridge history only. Full-note reading needs a plugin SDK
@@ -1063,6 +1128,32 @@ mod tests {
         s.permissions().kill_on("diary");
         assert_eq!(s.permissions().grant("diary"), PermissionState::Suspended);
         assert_eq!(s.permissions().kill_off("diary"), PermissionState::On);
+    }
+
+    #[test]
+    fn the_global_kill_switch_suspends_all_notes_and_a_later_grant_stays_suspended() {
+        let mut s = service();
+        s.permissions().grant("diary");
+        s.permissions().kill_on_all();
+        assert!(s.kill_switch());
+        assert_eq!(s.permissions().state("diary"), PermissionState::Suspended);
+        s.permissions().grant("new-note");
+        assert_eq!(s.permissions().state("new-note"), PermissionState::Suspended, "a grant while killed is recorded only (P1)");
+        assert!(s.list_permitted_notes().is_empty(), "suspended notes are not listed");
+        s.permissions().kill_off_all();
+        assert!(!s.kill_switch());
+        assert_eq!(s.permissions().state("diary"), PermissionState::On);
+        assert_eq!(s.permissions().state("new-note"), PermissionState::On, "the recorded grant is restored (P6)");
+        assert_eq!(s.permission_list(), vec![("diary".to_string(), PermissionState::On), ("new-note".to_string(), PermissionState::On)]);
+    }
+
+    #[test]
+    fn token_rotation_for_all_notes_turns_each_one_off() {
+        let mut s = service();
+        s.permissions().grant("diary");
+        s.permissions().grant("other");
+        s.permissions().token_rotated_all();
+        assert_eq!(s.permission_list(), vec![("diary".to_string(), PermissionState::Off), ("other".to_string(), PermissionState::Off)]);
     }
 
     #[test]

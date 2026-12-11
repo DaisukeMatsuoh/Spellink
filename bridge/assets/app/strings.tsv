@@ -54,3 +54,27 @@ aiSave	Save	保存	Guardar	Enregistrer
 aiSaved	Saved.	保存しました。	Guardado.	Enregistré.
 aiSavedRestart	Saved. Restart the bridge for it to take effect.	保存しました。ブリッジを再起動すると効きます。	Guardado. Reinicia el puente para que surta efecto.	Enregistré. Redémarrez le pont pour que cela prenne effet.
 aiRestart	These settings are saved but not in use yet: restart the bridge.	この設定は保存済みですが、まだ使われていません。ブリッジを再起動してください。	Estos ajustes están guardados pero aún no se usan: reinicia el puente.	Ces réglages sont enregistrés mais pas encore utilisés : redémarrez le pont.
+mcpTitle	Writing into notes	ノートへの書き込み	Escribir en las notas	Écrire dans les notes
+mcpHint	A token lets the Muse personal agent write into notes you permitted, through the relay. Keep it secret: anyone with it can write into your permitted notes.	トークンがあると、Muse パーソナルエージェントが、許可したノートに中継経由で書き込めるようになります。他の人に教えないでください。持っている人は、許可したノートに書き込めてしまいます。	Un token permite al agente personal de Muse escribir en las notas que permitiste, a través del relé. Mantenlo en secreto: quien lo tenga puede escribir en tus notas permitidas.	Un jeton permet à l’agent personnel Muse d’écrire dans les notes que vous avez autorisées, via le relais. Gardez-le secret : quiconque le possède peut écrire dans vos notes autorisées.
+mcpNoToken	No token yet. Issue one to connect.	トークンはまだありません。つなぐには発行してください。	Aún no hay token. Emite uno para conectar.	Aucun jeton pour l’instant. Émettez-en un pour connecter.
+mcpHasToken	Token issued (fingerprint {fp}).	トークンを発行済みです（指紋 {fp}）。	Token emitido (huella {fp}).	Jeton émis (empreinte {fp}).
+mcpTokenLabel	Token (shown once)	トークン（1 回だけ表示）	Token (se muestra una vez)	Jeton (affiché une seule fois)
+mcpCopy	Copy	コピー	Copiar	Copier
+mcpCopied	Copied.	コピーしました。	Copiado.	Copié.
+mcpCopyHint	Copy the token by selecting it.	トークンを選んでコピーしてください。	Copia el token seleccionándolo.	Copiez le jeton en le sélectionnant.
+mcpIssue	Issue a token	トークンを発行	Emitir un token	Émettre un jeton
+mcpRotate	Rotate (make a new one)	作り直す（新しいものにする）	Rotar (crear uno nuevo)	Renouveler (en créer un nouveau)
+mcpRevoke	Revoke	失効させる	Revocar	Révoquer
+mcpKillLabel	Stop writes from Muse	Muse からの書き込みを止める	Detener los escritos de Muse	Arrêter les écrits de Muse
+mcpKillHint	While on, no new writing is accepted. Writing already queued stays queued.	オンの間は、新しい書き込みを受け付けません。キューにある書き込みは、そのまま置きます。	Mientras esté activado, no se acepta ningún escrito nuevo. Los escritos en cola se quedan en cola.	Tant qu’il est activé, aucun nouvel écrit n’est accepté. Les écrits en file d’attente y restent.
+mcpKillSaved	Saved.	保存しました。	Guardado.	Enregistré.
+mcpNotesTitle	Permitted notes	許可されたノート	Notas permitidas	Notes autorisées
+mcpNoNotes	No notes are permitted yet. Permit a note on the device.	許可されたノートはまだありません。端末でノートを許可してください。	Aún no hay notas permitidas. Permite una nota en el dispositivo.	Aucune note autorisée pour l’instant. Autorisez une note sur l’appareil.
+mcpStateOn	permitted	許可中	permitida	autorisée
+mcpStateSuspended	paused	一時停止中	en pausa	en pause
+mcpStateOff	off	オフ	desactivada	désactivée
+confirmMcpRotate	Make a new token? The old token stops working, and every note's permission goes back to off — permit them again on the device.	新しいトークンを作りますか？ 古いトークンは使えなくなり、すべてのノートの許可はオフに戻ります。端末で許可し直してください。	¿Crear un token nuevo? El token anterior dejará de funcionar y el permiso de todas las notas volverá a desactivarse; vuelve a permitirlas en el dispositivo.	Créer un nouveau jeton ? L’ancien ne fonctionnera plus et l’autorisation de chaque note reviendra à désactivée : autorisez-les de nouveau sur l’appareil.
+confirmMcpRevoke	Revoke the token? The personal agent will no longer be able to write into notes.	トークンを失効させますか？ パーソナルエージェントは、ノートに書き込めなくなります。	¿Revocar el token? El agente personal ya no podrá escribir en las notas.	Révoquer le jeton ? L’agent personnel ne pourra plus écrire dans les notes.
+doneMcpIssue	Token issued. Copy it now — it is shown only this once.	トークンを発行しました。今コピーしてください。1 回だけの表示です。	Token emitido. Cópialo ahora: solo se muestra esta vez.	Jeton émis. Copiez-le maintenant : il n’est affiché qu’une seule fois.
+doneMcpRotate	A new token was made. Copy it now — it is shown only this once. The old token no longer works.	新しいトークンを作りました。今コピーしてください。1 回だけの表示です。古いトークンはもう使えません。	Se creó un token nuevo. Cópialo ahora: solo se muestra esta vez. El token anterior ya no funciona.	Un nouveau jeton a été créé. Copiez-le maintenant : il n’est affiché qu’une seule fois. L’ancien jeton ne fonctionne plus.
+doneMcpRevoke	Revoked.	失効させました。	Revocado.	Révoqué.

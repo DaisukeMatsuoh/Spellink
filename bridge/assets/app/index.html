@@ -22,6 +22,7 @@
   a { color: #0b57d0; }
   input[type=checkbox] { width: auto; }
   textarea { font: inherit; width: 100%; box-sizing: border-box; padding: .3rem; }
+  #mcpToken { width: 100%; box-sizing: border-box; font-family: monospace; }
   .field { margin: .8rem 0; }
   .field label { font-weight: 600; display: block; }
   .hint { color: #555; font-size: .9rem; margin: .1rem 0 .3rem; }
@@ -42,6 +43,15 @@
   <div class="field"><label for="aiAllow" id="aiAllowLabel"></label><div class="hint" id="aiAllowHint"></div><textarea id="aiAllow" rows="3" spellcheck="false" autocomplete="off"></textarea></div>
   <button id="aiSave" type="button"></button>
   <div class="line info" id="aiRestart" hidden></div>
+</div>
+<h2 id="mcpTitle"></h2>
+<div id="mcpBox" hidden>
+  <div class="line info" id="mcpStatus"></div>
+  <div class="hint" id="mcpHint"></div>
+  <div class="field" id="mcpTokenBox" hidden><label for="mcpToken" id="mcpTokenLabel"></label><br><input id="mcpToken" readonly autocomplete="off" spellcheck="false"> <button id="mcpCopy" type="button"></button></div>
+  <div><button id="mcpIssue" type="button"></button> <button id="mcpRotate" type="button"></button> <button id="mcpRevoke" type="button"></button></div>
+  <div class="field"><label><input id="mcpKill" type="checkbox"> <span id="mcpKillLabel"></span></label><div class="hint" id="mcpKillHint"></div></div>
+  <div class="field"><label id="mcpNotesTitle"></label><div id="mcpNotes"></div></div>
 </div>
 <p id="message" role="status" aria-live="polite"></p>
 <script src="/pair/pairlogic.js"></script>

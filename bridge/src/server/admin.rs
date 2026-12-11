@@ -34,6 +34,8 @@ pub struct AdminDeps {
     pub status: Option<Arc<dyn Fn() -> StatusInfo + Send + Sync>>,
     /// Reading and changing the AI settings (ADR 0022); none: the app page has no such section.
     pub ai: Option<AiAdmin>,
+    /// The MCP token screen (ADR 0025 §3); none: the app page has no such section.
+    pub mcp: Option<McpAdmin>,
 }
 
 /// What the AI settings of the app page are (ADR 0022: the owner's own computer is the only place
@@ -61,6 +63,57 @@ struct AiJson {
     settings: AiSettings,
     /// Saved, but the running bridge still uses the earlier ones: a restart makes them take effect.
     restart_needed: bool,
+}
+
+/// One note in the Bridge App's permitted-note list (display only: MCP
+/// cannot change permission, ADR 0022 T3).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpNoteJson {
+    pub note_id: String,
+    /// `off` / `on` / `suspended` (muse-write.md table 2).
+    pub state: String,
+}
+
+/// What the Bridge App shows about the MCP token (ADR 0025 §3): whether a
+/// token exists, its fingerprint, the kill switch, and the permitted-note
+/// list. The token itself is never in this value: it is returned only once,
+/// by the issue/rotate call, for the owner to copy.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpStatusJson {
+    pub has_token: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub token_fingerprint: String,
+    pub kill_switch: bool,
+    pub notes: Vec<McpNoteJson>,
+}
+
+/// The MCP token screen of the app page: issuing, rotating and revoking the
+/// token, and the kill switch. Built by `mcptoken::mcp_admin`.
+#[derive(Clone)]
+pub struct McpAdmin {
+    /// The saved state (never the token itself).
+    pub get: Arc<dyn Fn() -> McpStatusJson + Send + Sync>,
+    /// Issues a token; an error when one already exists (rotate instead).
+    /// The token is returned only here, for the owner to copy once.
+    pub issue: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
+    /// Replaces the token (P5: permission goes back to off).
+    pub rotate: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
+    /// Revokes the token; an error when there is none.
+    pub revoke: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    /// The kill switch: on stops new writes from Muse (P2), off restores a
+    /// recorded grant (P6).
+    pub set_kill: Arc<dyn Fn(bool) + Send + Sync>,
+}
+
+/// An issued or rotated token, returned once, with the status around it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpIssuedJson {
+    token: String,
+    #[serde(flatten)]
+    status: McpStatusJson,
 }
 
 /// What the bridge knows about itself that the ledger does not.
@@ -226,6 +279,61 @@ impl AdminDeps {
                         }
                         Err(why) => (StatusCode::BAD_REQUEST, format!("{why}\n")).into_response(),
                     }
+                }),
+            )
+            .route(
+                "/admin/mcp",
+                get(|State(a): State<AdminDeps>| async move {
+                    match &a.mcp {
+                        None => StatusCode::NOT_FOUND.into_response(),
+                        Some(m) => Json((m.get)()).into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/admin/mcp/token/issue",
+                post(|State(a): State<AdminDeps>| async move {
+                    let Some(m) = a.mcp.clone() else { return StatusCode::NOT_FOUND.into_response() };
+                    match (m.issue)() {
+                        Ok(token) => (StatusCode::CREATED, Json(McpIssuedJson { token, status: (m.get)() })).into_response(),
+                        Err(why) => (StatusCode::CONFLICT, format!("{why}\n")).into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/admin/mcp/token/rotate",
+                post(|State(a): State<AdminDeps>| async move {
+                    let Some(m) = a.mcp.clone() else { return StatusCode::NOT_FOUND.into_response() };
+                    match (m.rotate)() {
+                        Ok(token) => Json(McpIssuedJson { token, status: (m.get)() }).into_response(),
+                        Err(why) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{why}\n")).into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/admin/mcp/token/revoke",
+                post(|State(a): State<AdminDeps>| async move {
+                    let Some(m) = a.mcp.clone() else { return StatusCode::NOT_FOUND.into_response() };
+                    match (m.revoke)() {
+                        Ok(()) => Json((m.get)()).into_response(),
+                        Err(why) => (StatusCode::NOT_FOUND, format!("{why}\n")).into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/admin/mcp/kill",
+                post(|State(a): State<AdminDeps>, req: Request| async move {
+                    let Some(m) = a.mcp.clone() else { return StatusCode::NOT_FOUND.into_response() };
+                    #[derive(Deserialize)]
+                    struct In {
+                        on: bool,
+                    }
+                    let input: In = match read_json(req).await {
+                        Ok(i) => i,
+                        Err(r) => return r,
+                    };
+                    (m.set_kill)(input.on);
+                    Json((m.get)()).into_response()
                 }),
             )
             .route(

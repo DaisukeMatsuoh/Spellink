@@ -170,7 +170,7 @@ const MAX_TTL_HOURS: i64 = 24 * 30;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
-    /// "claude-code" (the only one so far).
+    /// "claude-code" or "muse-code" (ADR 0024; the Model API is out of scope).
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub kind: String,
     /// Passed to the AI (e.g. "haiku"); empty uses its default.
@@ -182,7 +182,7 @@ pub struct ProviderConfig {
 }
 
 /// The values `provider.kind` may have.
-pub const KNOWN_PROVIDERS: &[&str] = &["claude-code"];
+pub const KNOWN_PROVIDERS: &[&str] = &["claude-code", "muse-code"];
 
 /// Seconds.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -288,7 +288,8 @@ impl Config {
             }
         }
         if exe.is_empty() {
-            exe = "claude".into();
+            // The usual name of the CLI for the chosen provider.
+            exe = if kind == "muse-code" { "muse" } else { "claude" }.into();
         }
         (kind, model, exe)
     }
@@ -776,13 +777,25 @@ mod tests {
     }
 
     #[test]
+    fn muse_code_is_a_known_provider_with_muse_as_its_usual_executable() {
+        let c = Config { provider: Some(ProviderConfig { kind: "muse-code".into(), model: "muse-spark-1.3".into(), ..Default::default() }), ..Default::default() };
+        let (kind, model, exe) = c.provider_settings();
+        assert_eq!((kind.as_str(), model.as_str(), exe.as_str()), ("muse-code", "muse-spark-1.3", "muse"));
+        // An explicit executable wins over the usual name, as for claude-code.
+        let c = Config { provider: Some(ProviderConfig { kind: "muse-code".into(), executable: "/opt/muse".into(), ..Default::default() }), ..Default::default() };
+        assert_eq!(c.provider_settings().2, "/opt/muse");
+        // The claude-code default is unchanged.
+        assert_eq!(Config::default().provider_settings().2, "claude");
+    }
+
+    #[test]
     fn an_unknown_provider_is_refused_by_name_and_with_the_choices() {
         let (_d, s) = store();
-        for (body, ok) in [(r#"{"token":"x"}"#, true), (r#"{"token":"x","provider":{"kind":"claude-code"}}"#, true), (r#"{"token":"x","provider":{"kind":"gpt-9"}}"#, false)] {
+        for (body, ok) in [(r#"{"token":"x"}"#, true), (r#"{"token":"x","provider":{"kind":"claude-code"}}"#, true), (r#"{"token":"x","provider":{"kind":"muse-code"}}"#, true), (r#"{"token":"x","provider":{"kind":"gpt-9"}}"#, false)] {
             write_config(&s, body);
             match (s.load(), ok) {
                 (Ok(_), true) => {}
-                (Err(e), false) => assert!(e.contains("gpt-9") && e.contains("claude-code") && e.contains("config.json"), "{e}"),
+                (Err(e), false) => assert!(e.contains("gpt-9") && e.contains("claude-code") && e.contains("muse-code") && e.contains("config.json"), "{e}"),
                 (r, _) => panic!("{body}: {r:?}"),
             }
         }

@@ -7,7 +7,7 @@ use crate::devices::{self, FileStore, Hooks, Registry, registry::PackageData};
 use crate::glyphs::{self, Font};
 use crate::history;
 use crate::protocol::{self, Settings};
-use crate::provider::{Provider, claudecode};
+use crate::provider::{Provider, claudecode, musecode};
 use crate::relay::room_id;
 use crate::server::admin::{AdminDeps, AiAdmin, AiSettings, ProviderInfo, StatusInfo};
 use crate::server::run::Runs;
@@ -233,6 +233,11 @@ pub fn new_provider(cfg: &Config) -> Result<Arc<dyn Provider>, String> {
     let (kind, model, executable) = cfg.provider_settings();
     match kind.as_str() {
         "claude-code" => Ok(Arc::new(claudecode::Runner::new(&executable, &model)?.with_ai(cfg.ai_environment(), cfg.tool_rules(), cfg.ai_instructions()))),
+        // ADR 0024 §4: tools are not passed to Muse Code in the first stage, so the
+        // tool rules are deliberately dropped here; environment and standing
+        // instructions still reach it through the system prompt. The CLI
+        // behaviour itself is UNVERIFIED (see provider::musecode).
+        "muse-code" => Ok(Arc::new(musecode::Runner::new(&executable, &model)?.with_ai(cfg.ai_environment(), cfg.ai_instructions()))),
         other => Err(format!("unknown provider {other:?}")), // Config::validate already refused it
     }
 }

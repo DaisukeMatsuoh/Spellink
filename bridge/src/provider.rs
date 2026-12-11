@@ -13,6 +13,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub mod claudecode;
+pub mod musecode;
 pub mod warm;
 pub mod warm_table;
 

@@ -17,6 +17,7 @@ pub mod lan;
 pub mod layout;
 pub mod localguard;
 pub mod measure;
+pub mod musewrite;
 pub mod names;
 pub mod namesproto;
 pub mod probe;

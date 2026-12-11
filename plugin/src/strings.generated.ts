@@ -109,6 +109,12 @@ export const STRINGS = {
     sectionConnection: 'Connection',
     sectionWriting: 'Writing',
     sectionBehavior: 'Behavior',
+    sectionMuse: 'Muse writes',
+    musePermissionLabel: 'Let Muse read and write in this note',
+    musePermissionHelp:
+      'Only for the note that is open now. The bridge remembers the list; the plugin cannot store it on the device. Muse writes only into notes you permit here.',
+    musePermissionNoNote:
+      'Open the settings from inside a note to change this.',
     sectionData: 'Data',
     sectionSupport: 'Support',
   },
@@ -219,6 +225,11 @@ export const STRINGS = {
     sectionConnection: 'つながり',
     sectionWriting: '書き方',
     sectionBehavior: '動作',
+    sectionMuse: 'Muse からの書き込み',
+    musePermissionLabel: 'このノートを Muse に読ませる・書かせる',
+    musePermissionHelp:
+      'いま開いているノートだけです。許可の一覧はブリッジが保存します（プラグインは端末に保存できません）。Muse からの書き込みは、ここで許可したノートだけに届きます。',
+    musePermissionNoNote: 'ノートの中から設定を開くと、切り替えられます。',
     sectionData: 'データ',
     sectionSupport: 'サポート',
   },
@@ -329,6 +340,12 @@ export const STRINGS = {
     sectionConnection: 'Conexión',
     sectionWriting: 'Escritura',
     sectionBehavior: 'Comportamiento',
+    sectionMuse: 'Escritura de Muse',
+    musePermissionLabel: 'Permitir que Muse lea y escriba en esta nota',
+    musePermissionHelp:
+      'Solo para la nota abierta ahora. El puente recuerda la lista; el plugin no puede guardarla en el dispositivo. Muse solo escribe en las notas que permitas aquí.',
+    musePermissionNoNote:
+      'Abre los ajustes desde dentro de una nota para cambiarlo.',
     sectionData: 'Datos',
     sectionSupport: 'Soporte',
   },
@@ -440,6 +457,12 @@ export const STRINGS = {
     sectionConnection: 'Connexion',
     sectionWriting: 'Écriture',
     sectionBehavior: 'Comportement',
+    sectionMuse: 'Écriture de Muse',
+    musePermissionLabel: 'Autoriser Muse à lire et écrire dans cette note',
+    musePermissionHelp:
+      'Uniquement pour la note ouverte. Le pont conserve la liste ; le plugin ne peut pas la stocker sur l’appareil. Muse n’écrit que dans les notes autorisées ici.',
+    musePermissionNoNote:
+      'Ouvrez les réglages depuis une note pour modifier ce réglage.',
     sectionData: 'Données',
     sectionSupport: 'Assistance',
   },

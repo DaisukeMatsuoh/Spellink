@@ -73,7 +73,21 @@ export type ClientMessage =
   | {type: 'setSettings'; settings: Settings}
   | {type: 'clearHistory'}
   /** Forget the conversation of the note with this key only. */
-  | {type: 'forgetNote'; note: string};
+  | {type: 'forgetNote'; note: string}
+  /**
+   * The permitted-note list for this session (ADR 0025, table 2): the notes
+   * Muse may read and write in. The bridge grants the notes newly in the
+   * list and revokes the ones this session granted before but no longer
+   * lists. Permission is granted only here, in the plugin, never by MCP.
+   */
+  | {type: 'musePermissions'; notes: string[]}
+  /**
+   * The answer to a `museWrite` delivery: whether the write finished, and
+   * why not when it did not (`reason` is a short error string, never note
+   * text). Nothing sends this yet: the real delivery is not implemented in
+   * this slice.
+   */
+  | {type: 'museWriteAck'; id: string; ok: boolean; reason: string};
 
 export type BridgeMessage =
   | {
@@ -82,6 +96,9 @@ export type BridgeMessage =
       version: string;
       protocol: number;
       settings?: Settings;
+      /** The notes the bridge already permits Muse to write in (ADR 0025):
+       * the plugin seeds its permission toggle from this on connect. */
+      musePermitted?: string[];
     }
   | {type: 'settings'; settings: Settings}
   | {type: 'historyCleared'; notes: number}
@@ -115,4 +132,20 @@ export type BridgeMessage =
       seq?: number;
       code: string;
       message: string;
-    };
+    }
+  /**
+   * A Muse-initiated write into a permitted note (ADR 0025, muse-write.md):
+   * `id` is the write id, `note` the note id, `text` the text to append
+   * (at most 2000 characters). The real delivery — writing the text as
+   * handwriting — is not implemented in this slice: `frames.ts` validates
+   * the frame, and a later slice writes it and answers `museWriteAck`.
+   */
+  | {
+      type: 'museWrite';
+      id: string;
+      seq?: number;
+      note: string;
+      text: string;
+    }
+  /** Cancels a `museWrite` delivery in flight; written strokes are kept. */
+  | {type: 'museWriteCancel'; id: string; seq?: number};

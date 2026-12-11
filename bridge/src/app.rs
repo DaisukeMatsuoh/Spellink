@@ -364,6 +364,7 @@ pub async fn serve() -> Result<(), String> {
         sessions: sessions.clone(),
         pair_request_wait: Duration::ZERO,
         pairing_max: Duration::ZERO,
+        muse_write: Some(muse_write.clone()),
     });
     deps_cell.set(deps.clone()).map_err(|_| "the server is already set up".to_string())?;
     if let Some(rooms) = &rooms {

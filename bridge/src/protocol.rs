@@ -28,6 +28,13 @@ fn is_zero(n: &i64) -> bool {
 ///   - "setSettings": settings — change user settings stored on the bridge
 ///   - "clearHistory": forget the conversations of every note
 ///   - "forgetNote": note — forget the conversation of that note only
+///   - "musePermissions": notes — the plugin's permitted-note list for this
+///     session (ADR 0025, table 2): the bridge grants the notes newly in the
+///     list and revokes the ones this session granted before but no longer
+///     lists. Permission is granted only in the plugin, never by MCP.
+///   - "museWriteAck": id, ok, reason — the plugin's answer to a `museWrite`
+///     delivery: whether the write finished, and why not when it did not.
+///     An ack for an unknown write id is ignored (a late result, I1).
 ///   - "probe": id, data — a speed measurement: the bridge stores nothing and answers `probeAck`
 ///     with the size of `data` as it arrived, so the plugin can time a payload of a known size
 ///   - "pairRequest": id (the device's id), gen, code (eight digits shown on the device) — only
@@ -61,6 +68,20 @@ pub struct ClientMessage {
     pub generation: i64,
     #[serde(default, skip_serializing_if = "is_empty")]
     pub code: String,
+    /// `musePermissions`: the plugin's permitted-note list for this session.
+    /// `None` when the frame carries no list at all (refused, not an empty
+    /// list: an empty list is a real sync that revokes what this session
+    /// granted before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<Vec<String>>,
+    /// `museWriteAck`: whether the `museWrite` delivery finished. `None`
+    /// when the frame does not say (refused, not a failure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// `museWriteAck`: why a delivery did not finish (a short error string,
+    /// never note text; at most 256 characters, the `WriteFailure` cap).
+    #[serde(default, skip_serializing_if = "is_empty")]
+    pub reason: String,
 }
 
 impl ClientMessage {
@@ -142,6 +163,14 @@ pub struct Welcome {
     pub version: String,
     pub protocol: i64,
     pub settings: Settings,
+    /// The notes this bridge already permits Muse to write in (ADR 0025):
+    /// the plugin seeds its permission toggle from this on connect, so a
+    /// grant made in an earlier session is not lost when the plugin restarts
+    /// (the plugin cannot persist data on the device). Empty when the bridge
+    /// offers no Muse writes, or nothing is permitted yet — omitted then, so
+    /// an older plugin ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "musePermitted")]
+    pub muse_permitted: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -253,6 +282,39 @@ mod tests {
             assert!(ClientMessage::parse(bad.as_bytes()).is_err(), "{bad:?}");
         }
         assert_eq!(ClientMessage::parse(b"{}").unwrap().kind, "", "an empty object is a message with no type");
+    }
+
+    #[test]
+    fn a_muse_permissions_message_reads_the_plugins_list() {
+        let m = ClientMessage::parse(br#"{"type":"musePermissions","notes":["diary","other"]}"#).unwrap();
+        assert_eq!(m.kind.as_str(), "musePermissions");
+        assert_eq!(m.notes.as_deref(), Some(["diary".to_string(), "other".to_string()].as_slice()));
+        // No list at all is not an empty list: the session must refuse it,
+        // not revoke everything this session granted.
+        assert_eq!(ClientMessage::parse(br#"{"type":"musePermissions"}"#).unwrap().notes, None);
+        assert_eq!(ClientMessage::parse(br#"{"type":"musePermissions","notes":[]}"#).unwrap().notes, Some(vec![]));
+        // A list that is not a list is not a message at all.
+        assert!(ClientMessage::parse(br#"{"type":"musePermissions","notes":"diary"}"#).is_err());
+    }
+
+    #[test]
+    fn a_muse_write_ack_reads_ok_and_reason() {
+        let m = ClientMessage::parse(br#"{"type":"museWriteAck","id":"w1","ok":true,"reason":""}"#).unwrap();
+        assert_eq!((m.kind.as_str(), m.id.as_str(), m.ok), ("museWriteAck", "w1", Some(true)));
+        let m = ClientMessage::parse(br#"{"type":"museWriteAck","id":"w1","ok":false,"reason":"not_implemented"}"#).unwrap();
+        assert_eq!((m.ok, m.reason.as_str()), (Some(false), "not_implemented"));
+        // No `ok` is not a failure: the session must refuse it.
+        assert_eq!(ClientMessage::parse(br#"{"type":"museWriteAck","id":"w1"}"#).unwrap().ok, None);
+    }
+
+    #[test]
+    fn the_welcome_names_the_notes_muse_may_already_write_in() {
+        let w = Welcome { kind: "welcome", bridge: "b".into(), provider: String::new(), version: "0".into(), protocol: 1, settings: Settings::default(), muse_permitted: vec!["diary".into()] };
+        assert_eq!(serde_json::to_string(&w).unwrap(), r#"{"type":"welcome","bridge":"b","version":"0","protocol":1,"settings":{"showProgress":false,"lineTilt":false,"tiltDegrees":0.0,"thinkingAnimation":false,"fullWidthSpacing":0,"halfWidthSpacing":0,"avoidOverwriting":false,"busyNotice":false},"musePermitted":["diary"]}"#);
+        // Nothing permitted: the field is omitted, so an older plugin
+        // ignores it instead of choking on a new field.
+        let w = Welcome { kind: "welcome", bridge: "b".into(), provider: String::new(), version: "0".into(), protocol: 1, settings: Settings::default(), muse_permitted: vec![] };
+        assert!(!serde_json::to_string(&w).unwrap().contains("musePermitted"));
     }
 
     #[test]

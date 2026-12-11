@@ -83,6 +83,7 @@ pub fn default_deps(p: Arc<dyn Provider>) -> Deps {
         sessions: Arc::new(Sessions::default()),
         pair_request_wait: Duration::ZERO,
         pairing_max: Duration::ZERO,
+        muse_write: None,
     }
 }
 

@@ -4,6 +4,7 @@ import {MAX_EXTRA_PAGES, parseFrame, parseSettings} from './frames';
 import {t} from './i18n';
 import {NoiseInitiator, pskFromToken, type SecureChannel} from './noise';
 import type {BridgeMessage, ClientMessage, Settings} from './protocol';
+import {parsePermittedNotes} from './musePermission';
 import {trace} from './trace';
 import {utf8Decode, utf8Encode} from './utf8';
 
@@ -45,6 +46,10 @@ export class BridgeConnection {
     readonly provider = '',
     /** The bridge's own version ("" if it did not say, or said something we cannot use). */
     readonly bridgeVersion = '',
+    /** The notes the bridge already permits Muse to write in (ADR 0025):
+     * the welcome names them, so the settings screen can seed its
+     * permission toggle from them. */
+    readonly musePermitted: string[] = [],
   ) {
     ws.onmessage = e => {
       let m: {value: unknown} | null;
@@ -294,6 +299,10 @@ export function connectFirst(
               typeof w.version === 'string' && parseVersion(w.version)
                 ? w.version
                 : '',
+              // A welcome that does not name permitted notes, or names a
+              // damaged list, seeds an empty list: nothing is permitted
+              // until the user grants it in the settings.
+              parsePermittedNotes(w.musePermitted) ?? [],
             ),
           );
         };

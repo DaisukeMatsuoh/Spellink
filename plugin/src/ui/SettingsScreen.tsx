@@ -10,7 +10,13 @@ import {loadBridges} from '../bridgeConfig';
 import {t} from '../i18n';
 import type {Settings} from '../protocol';
 import {forgetThisNote} from '../forget';
-import {closeView, ensurePermissions} from '../sdk';
+import {
+  grantNote,
+  parsePermittedNotes,
+  permittedNotesMessage,
+  revokeNote,
+} from '../musePermission';
+import {closeView, ensurePermissions, noteContext} from '../sdk';
 import {show} from '../session';
 import {Button, Section, styles, Switch} from './common';
 import {Slider} from './Slider';
@@ -32,6 +38,14 @@ export function SettingsScreen() {
   const [conn, setConn] = useState<BridgeConnection | null>(null);
   const [destination, setDestination] = useState('');
   const [bridgeVersion, setBridgeVersion] = useState('');
+  /** The notes Muse may read and write in (ADR 0025): seeded from the
+   * welcome, changed only by the toggle below, and sent to the bridge on
+   * every change. The plugin cannot persist this on the device, so the
+   * bridge is the list's home. */
+  const [permitted, setPermitted] = useState<string[]>([]);
+  /** The note that is open now (its file path is the note id the bridge
+   * uses); null when the settings were opened from the plugin list. */
+  const [currentNote, setCurrentNote] = useState<string | null>(null);
 
   useEffect(() => {
     let c: BridgeConnection | null = null;
@@ -55,7 +69,14 @@ export function SettingsScreen() {
       setDestination(c.provider);
       setBridgeVersion(c.bridgeVersion);
       setSettings(c.settings);
+      setPermitted(parsePermittedNotes(c.musePermitted) ?? []);
       setStatus(t('connectedTo', {name: c.name}));
+      // The toggle below is for the note that is open now; like
+      // `forgetThisNote`, there is no note when the settings were opened
+      // from the plugin list rather than from inside a note.
+      noteContext()
+        .then(ctx => setCurrentNote(ctx.filePath))
+        .catch(() => setCurrentNote(null));
     })();
     return () => c?.close();
   }, []);
@@ -75,6 +96,27 @@ export function SettingsScreen() {
       }
     },
     [change, settings],
+  );
+
+  /** The Muse permission toggle (ADR 0025, table 2, P1): grants or revokes
+   * the note that is open now, and sends the whole permitted list to the
+   * bridge, which saves it. MCP cannot change permission. */
+  const toggleMusePermission = useCallback(
+    (granted: boolean) => {
+      if (!conn || !currentNote) {
+        return;
+      }
+      const next = granted
+        ? grantNote(permitted, currentNote)
+        : revokeNote(permitted, currentNote);
+      const msg = permittedNotesMessage(next);
+      if (!msg) {
+        return; // the list is not one the bridge would accept: leave it alone
+      }
+      setPermitted(next);
+      conn.send(msg);
+    },
+    [conn, currentNote, permitted],
   );
 
   const older = olderSide(PLUGIN_VERSION, bridgeVersion);
@@ -165,6 +207,23 @@ export function SettingsScreen() {
             disabled={!settings}
             onChange={on('busyNotice')}
           />
+        </Section>
+
+        <Section title={t('sectionMuse')}>
+          <Switch
+            label={t('musePermissionLabel')}
+            help={t('musePermissionHelp')}
+            value={!!currentNote && permitted.includes(currentNote)}
+            disabled={!conn || !currentNote}
+            onChange={() =>
+              toggleMusePermission(
+                !(!!currentNote && permitted.includes(currentNote)),
+              )
+            }
+          />
+          {!currentNote ? (
+            <Text style={styles.help}>{t('musePermissionNoNote')}</Text>
+          ) : null}
         </Section>
 
         <Section title={t('sectionData')}>

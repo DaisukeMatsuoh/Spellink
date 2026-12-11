@@ -437,6 +437,7 @@ mod tests {
             sessions: Arc::new(Default::default()),
             pair_request_wait: Duration::ZERO,
             pairing_max: Duration::ZERO,
+            muse_write: None,
         })
     }
 

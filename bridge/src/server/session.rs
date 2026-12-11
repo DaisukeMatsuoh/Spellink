@@ -7,6 +7,7 @@ use super::{Deps, LogFn};
 use crate::devices::registry::{Conn, DENY_UNKNOWN_DEVICE};
 use crate::history::Turn;
 use crate::layout::{Composer, Layout, capacity};
+use crate::musewrite::{MAX_PERSISTED_NOTES, valid_id};
 use crate::protocol::{self, ClientMessage, ErrorFrame, HistoryCleared, PairDenied, PairGrant, ProbeAck, SettingsReply, Status, Welcome};
 use crate::provider::{self, AskError, Request, Sink};
 use crate::securechan::{self, Channel};
@@ -66,6 +67,11 @@ pub struct Session {
     /// The first failed write has been logged.
     write_err: AtomicBool,
     ask: Mutex<AskState>,
+    /// The notes this session granted Muse permission for (ADR 0025, table
+    /// 2): a `musePermissions` list is applied as a diff against this set,
+    /// so a session that only knows the note open now cannot revoke a
+    /// permission another session granted, or one restored from disk.
+    muse_granted: Mutex<std::collections::HashSet<String>>,
 }
 
 /// Checks an untrusted layout from the plugin.
@@ -128,6 +134,7 @@ impl Session {
             pairing: AtomicBool::new(false),
             write_err: AtomicBool::new(false),
             ask: Mutex::new(AskState::default()),
+            muse_granted: Mutex::new(std::collections::HashSet::new()),
         });
         s.run(rx).await;
     }
@@ -147,6 +154,7 @@ impl Session {
             pairing: AtomicBool::new(false),
             write_err: AtomicBool::new(false),
             ask: Mutex::new(AskState::default()),
+            muse_granted: Mutex::new(std::collections::HashSet::new()),
         });
         (s, rx)
     }
@@ -315,7 +323,15 @@ impl Session {
             }
         } else {
             self.log(&format!("connected: {} ({:.80})", self.peer, client));
-            self.send(&Welcome { kind: "welcome", bridge: self.deps.name.clone(), provider: self.provider_name(), version: self.deps.version.clone(), protocol: protocol::VERSION, settings: (self.deps.settings)() });
+            self.send(&Welcome {
+                kind: "welcome",
+                bridge: self.deps.name.clone(),
+                provider: self.provider_name(),
+                version: self.deps.version.clone(),
+                protocol: protocol::VERSION,
+                settings: (self.deps.settings)(),
+                muse_permitted: self.deps.muse_write.as_ref().map_or_else(Vec::new, |s| s.lock().unwrap().list_permitted_notes()),
+            });
             self.serve_messages(&mut rx).await;
         }
         if device {
@@ -369,6 +385,62 @@ impl Session {
                     self.send(&HistoryCleared { kind: "historyCleared", notes: n });
                 }
                 "prepare" => self.prepare(&m),
+                "musePermissions" => {
+                    // The plugin's permitted-note list for this session (ADR
+                    // 0025, table 2, P1): applied as a diff against what
+                    // this session granted before, then saved to disk by the
+                    // service (muse-writes.json). A list that is not a list,
+                    // or holds a note id the bridge will not accept, is
+                    // refused and the connection is dropped, like the other
+                    // bad frames here. Permission is granted only in the
+                    // plugin, never by MCP (ADR 0022 T3) — this message is
+                    // the one place it changes, and it only ever comes from
+                    // an authenticated plugin session.
+                    let Some(svc) = &self.deps.muse_write else {
+                        self.fail("bad_request", "muse writes are not available");
+                        return;
+                    };
+                    let Some(notes) = m.notes else {
+                        self.fail("bad_request", "musePermissions needs the note list");
+                        return;
+                    };
+                    if notes.len() > MAX_PERSISTED_NOTES || notes.iter().any(|n| !valid_id(n)) {
+                        self.fail("bad_request", "musePermissions needs valid note ids");
+                        return;
+                    }
+                    let want: std::collections::HashSet<String> = notes.into_iter().collect();
+                    let mut granted = self.muse_granted.lock().unwrap();
+                    let mut svc = svc.lock().unwrap();
+                    for id in want.difference(&granted) {
+                        svc.grant_note(id);
+                    }
+                    for id in granted.difference(&want).cloned().collect::<Vec<_>>() {
+                        svc.revoke_note(&id);
+                    }
+                    self.log(&format!("muse permissions: this session now permits {} note(s)", want.len()));
+                    *granted = want;
+                }
+                "museWriteAck" => {
+                    // The plugin's answer to a `museWrite` delivery (I39):
+                    // whether the write finished, and why not when it did
+                    // not. An ack for an unknown write id is ignored (a late
+                    // result, I1) — `plugin_ack` returns `None` for it. The
+                    // delivery itself is not implemented in the plugin yet,
+                    // so live acks are still to come from a later slice.
+                    let Some(svc) = &self.deps.muse_write else {
+                        self.fail("bad_request", "muse writes are not available");
+                        return;
+                    };
+                    let Some(ok) = m.ok else {
+                        self.fail("bad_request", "museWriteAck needs ok");
+                        return;
+                    };
+                    if !valid_id(&m.id) || m.reason.chars().count() > 256 {
+                        self.fail("bad_request", "museWriteAck needs a write id and a short reason");
+                        return;
+                    }
+                    svc.lock().unwrap().plugin_ack(&m.id, ok, &m.reason);
+                }
                 "report" => (self.deps.report)(&self.peer, m.data.as_ref()),
                 "probe" => {
                     // A speed measurement (docs/spec/interfaces.md): nothing is stored or run.

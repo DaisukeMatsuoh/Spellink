@@ -58,10 +58,18 @@ export type ClientMessage =
       lang: Lang;
       layout: LayoutParams;
     }
+  /**
+   * A question is about to come (the handwriting is still being read): the bridge may start the AI
+   * now. Not answered. `lang` is a guess, the language of the last question; the real one is in
+   * the `ask` (docs/spec/ai-warm.md).
+   */
+  | {type: 'prepare'; lang: Lang; layout: LayoutParams}
   | {type: 'cancel'; id: string}
   /** After a dropped connection: send the answer's frames from number `next` on. */
   | {type: 'resume'; id: string; next: number}
   | {type: 'report'; data: unknown}
+  /** A speed measurement (diagnostics): the bridge answers `probeAck` and stores nothing. */
+  | {type: 'probe'; id: string; data: unknown}
   | {type: 'setSettings'; settings: Settings}
   | {type: 'clearHistory'}
   /** Forget the conversation of the note with this key only. */
@@ -77,6 +85,7 @@ export type BridgeMessage =
     }
   | {type: 'settings'; settings: Settings}
   | {type: 'historyCleared'; notes: number}
+  | {type: 'probeAck'; id: string; bytes: number}
   | {type: 'status'; id: string; stage: 'thinking' | 'writing' | 'alive'}
   | {
       type: 'line';

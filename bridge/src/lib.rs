@@ -25,6 +25,7 @@ pub mod protocol;
 pub mod provider;
 pub mod random;
 pub mod relay;
+pub mod relmcp;
 pub mod securechan;
 pub mod server;
 pub mod service;

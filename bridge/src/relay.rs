@@ -7,10 +7,20 @@
 //! bridge ──/v1/relay/bridge?room=R──▶ relay   (control: one per bridge, long-lived)
 //! plugin ──/v1/relay/client?room=R──▶ relay ──{"type":"session","id":S}──▶ bridge
 //! bridge ──/v1/relay/accept?room=R&session=S──▶ relay  ⇄ frames ⇄ plugin
+//!
+//! The relay also serves the MCP gateway for Muse-initiated writes into
+//! permitted notes (ADR 0025, `docs/spec/muse-write.md` table 3,
+//! `crate::relmcp`): `POST /mcp` (streamable HTTP, no room id in the URL, no
+//! SSE stream in this slice — `GET /mcp` is 405). A Muse-side write passes
+//! through the relay in plaintext only for a note the user permitted per
+//! note; a lasso ask stays encrypted end to end, and the relay never logs or
+//! stores note text. The relay forwards one tool call over the bridge's
+//! control connection as `{"type":"mcp",...}` and waits at most 10 s for the
+//! `{"type":"mcp_result",...}` answer; it holds no queue (R4/R5).
 //! ```
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequest, Request};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -19,12 +29,18 @@ use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::relmcp::{
+    BRIDGE_WAIT, MCP_PATH, MCP_RATE_LIMIT_PER_MIN, McpGateway, build_mcp_frame, log_line, new_call_id, parse_mcp_result, valid_mcp_token_hash,
+};
+use crate::relmcp::{BridgeCall, BridgeError};
 use crate::stats::Stats;
 
 pub const BRIDGE_PATH: &str = "/v1/relay/bridge";
@@ -193,6 +209,9 @@ fn source_of(headers: &HeaderMap, peer: SocketAddr, trust_proxy: bool) -> String
 enum Ctrl {
     /// Tell the bridge a plugin wants a session; the answer says whether the frame was written.
     Session { frame: String, written: oneshot::Sender<bool> },
+    /// One MCP tool call for the bridge; the answer says whether the frame was written.
+    /// The bridge's `mcp_result` is correlated by `call_id` (see `Inner::mcp_pending`).
+    McpCall { frame: String, call_id: String, written: oneshot::Sender<bool> },
     /// Another control connection took the room.
     Replaced,
 }
@@ -260,6 +279,14 @@ struct Inner {
     rooms: Mutex<HashMap<String, Room>>,
     next_epoch: AtomicU64,
     stats: Arc<Stats>,
+    /// MCP token hash -> room (ADR 0025 §3). The relay stores only the hash,
+    /// never the token; a bridge registers its hash over its control
+    /// connection, and the gateway resolves the room from it.
+    mcp_tokens: Arc<Mutex<HashMap<String, String>>>,
+    /// Calls per token hash per minute (proposed 60; `relmcp::MCP_RATE_LIMIT_PER_MIN`).
+    mcp_limiter: Arc<Limiter>,
+    /// MCP calls waiting for a bridge answer, by call id.
+    mcp_pending: Mutex<HashMap<String, oneshot::Sender<Result<serde_json::Value, BridgeError>>>>,
 }
 
 /// The relay. It keeps everything in memory; restarting it just makes bridges reconnect.
@@ -290,6 +317,9 @@ impl Relay {
             rooms: Mutex::new(HashMap::new()),
             next_epoch: AtomicU64::new(1),
             stats,
+            mcp_tokens: Arc::new(Mutex::new(HashMap::new())),
+            mcp_limiter: Arc::new(Limiter::new(MCP_RATE_LIMIT_PER_MIN, minute)),
+            mcp_pending: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -315,6 +345,97 @@ impl Relay {
             .route(BRIDGE_PATH, mk(self, Kind::Bridge))
             .route(CLIENT_PATH, mk(self, Kind::Client))
             .route(ACCEPT_PATH, mk(self, Kind::Accept))
+            .route(
+                MCP_PATH,
+                get(|| async { (StatusCode::METHOD_NOT_ALLOWED, "GET /mcp is not supported: this gateway serves streamable HTTP over POST only, with no SSE stream in this slice\n") }).post({
+                    let me = self.clone();
+                    move |headers: HeaderMap, body: Bytes| {
+                        let me = me.clone();
+                        async move { me.handle_mcp(headers, body).await }
+                    }
+                }),
+            )
+    }
+
+    /// Registers an MCP token hash for a room (the bridge's control
+    /// connection sends this; re-registration replaces it). Test and operator
+    /// use only: the Bridge App token-issuing screen is a later slice.
+    pub fn register_mcp_token_hash(&self, token_hash: &str, room: &str) {
+        if valid_mcp_token_hash(token_hash) {
+            self.0.mcp_tokens.lock().unwrap().insert(token_hash.to_string(), room.to_string());
+        }
+    }
+
+    /// The room an MCP token hash belongs to, if it is registered.
+    pub fn mcp_room_for_hash(&self, token_hash: &str) -> Option<String> {
+        self.0.mcp_tokens.lock().unwrap().get(token_hash).cloned()
+    }
+
+    /// The gateway's bridge: forwards one tool call over the room's control
+    /// connection and waits for the bridge's answer (R2/R4–R7). The relay
+    /// holds no queue: an offline bridge, or one that does not answer within
+    /// `BRIDGE_WAIT` (10 s), fails the call.
+    pub async fn call_bridge_mcp(&self, room: &str, tool: &str, arguments: serde_json::Value) -> Result<serde_json::Value, BridgeError> {
+        let call_id = new_call_id();
+        let frame = build_mcp_frame(&call_id, tool, &arguments);
+        let ctrl = {
+            let rooms = self.0.rooms.lock().unwrap();
+            rooms.get(room).and_then(|r| r.ctrl.as_ref().map(|c| c.tx.clone()))
+        };
+        let Some(ctrl) = ctrl else { return Err(BridgeError::Offline) };
+        let (written_tx, written_rx) = oneshot::channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.0.mcp_pending.lock().unwrap().insert(call_id.clone(), reply_tx);
+        let sent = tokio::time::timeout(BRIDGE_WAIT, ctrl.send(Ctrl::McpCall { frame, call_id: call_id.clone(), written: written_tx })).await.is_ok_and(|r| r.is_ok());
+        if !sent {
+            self.0.mcp_pending.lock().unwrap().remove(&call_id);
+            return Err(BridgeError::Offline);
+        }
+        let written = tokio::time::timeout(BRIDGE_WAIT, written_rx).await.is_ok_and(|r| r.unwrap_or(false));
+        if !written {
+            self.0.mcp_pending.lock().unwrap().remove(&call_id);
+            return Err(BridgeError::Offline);
+        }
+        match tokio::time::timeout(BRIDGE_WAIT, reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => {
+                self.0.mcp_pending.lock().unwrap().remove(&call_id);
+                Err(BridgeError::Offline)
+            }
+            Err(_) => {
+                self.0.mcp_pending.lock().unwrap().remove(&call_id);
+                Err(BridgeError::Timeout)
+            }
+        }
+    }
+
+    /// Handles one `POST /mcp` body: a JSON-RPC 2.0 request answered by the
+    /// gateway, or a 204 for a notification. A body that is not JSON-RPC at
+    /// all is a parse error. Only metadata is logged (I4).
+    async fn handle_mcp(&self, headers: HeaderMap, body: Bytes) -> Response {
+        let authorization = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&body);
+        let Ok(body) = parsed else {
+            let err = serde_json::json!({"jsonrpc": "2.0", "id": null, "error": {"code": crate::relmcp::rpc_code::PARSE_ERROR, "message": "parse error"}});
+            return (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], format!("{err}\n")).into_response();
+        };
+        let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("").to_string();
+        let tool = body.get("params").and_then(|p| p.get("name")).and_then(|n| n.as_str()).unwrap_or("").to_string();
+        let text_len = body.get("params").and_then(|p| p.get("arguments")).and_then(|a| a.get("text")).and_then(|t| t.as_str()).map(|t| t.chars().count()).unwrap_or(0);
+        let note_id = body.get("params").and_then(|p| p.get("arguments")).and_then(|a| a.get("note_id")).and_then(|n| n.as_str()).map(str::to_string);
+        let gateway = McpGateway::new(self.0.mcp_tokens.clone(), self.0.mcp_limiter.clone(), Arc::new(RelayBridgeCall { relay: self.clone() }));
+        match gateway.handle(&body, authorization.as_deref()).await {
+            None => StatusCode::NO_CONTENT.into_response(),
+            Some(resp) => {
+                if method == "tools/call" {
+                    let result = if resp.get("error").is_some() { resp["error"]["message"].as_str().unwrap_or("error") } else { "ok" };
+                    // The log line carries the tool, the result, and the text
+                    // length only — never the note text (I4).
+                    self.log(&log_line(&tool, result, text_len, note_id.as_deref()));
+                }
+                (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], format!("{resp}\n")).into_response()
+            }
+        }
     }
 
     fn log(&self, s: &str) {
@@ -407,10 +528,37 @@ impl Relay {
                     Some(Ok(Message::Pong(p))) => {
                         if let Some(ms) = pinger.pong(&p, Instant::now()) { self.0.stats.ping_bridge(today(), ms); }
                     }
+                    Some(Ok(Message::Text(t))) => {
+                        // The bridge talks back on its control connection:
+                        // registering an MCP token hash, or answering an MCP
+                        // call. Anything else is ignored, as before.
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                            match v["type"].as_str() {
+                                Some("mcp_token") => {
+                                    if let Some(h) = v["token_hash"].as_str() {
+                                        self.register_mcp_token_hash(h, &id);
+                                    }
+                                }
+                                Some("mcp_result") => {
+                                    if let Some((call_id, result)) = parse_mcp_result(&t) {
+                                        if let Some(tx) = self.0.mcp_pending.lock().unwrap().remove(&call_id) {
+                                            let _ = tx.send(result);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     Some(Ok(_)) => {}
                 },
                 c = rx.recv() => match c {
                     Some(Ctrl::Session { frame, written }) => {
+                        let ok = sock.send(Message::Text(frame.into())).await.is_ok();
+                        let _ = written.send(ok);
+                        if !ok { break; }
+                    }
+                    Some(Ctrl::McpCall { frame, written, .. }) => {
                         let ok = sock.send(Message::Text(frame.into())).await.is_ok();
                         let _ = written.send(ok);
                         if !ok { break; }
@@ -543,6 +691,20 @@ fn random_session_id() -> String {
     hex::encode(b)
 }
 
+/// The gateway's bridge, backed by this relay: one tool call is forwarded
+/// over the room's control connection (`call_bridge_mcp`).
+struct RelayBridgeCall {
+    relay: Relay,
+}
+
+impl BridgeCall for RelayBridgeCall {
+    fn call(&self, room: &str, tool: &str, arguments: serde_json::Value) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, BridgeError>> + Send + '_>> {
+        let relay = self.relay.clone();
+        let (room, tool, arguments) = (room.to_string(), tool.to_string(), arguments);
+        Box::pin(async move { relay.call_bridge_mcp(&room, &tool, arguments).await })
+    }
+}
+
 async fn close_with(sock: &mut WebSocket, code: u16, reason: &'static str) {
     let _ = sock.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
 }
@@ -659,4 +821,88 @@ pub async fn run_cli(flags: &HashMap<String, String>) -> Result<(), String> {
         }
     }
     served
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relmcp::mcp_token_hash;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    fn test_relay() -> Relay {
+        Relay::new(Config::default(), Arc::new(|_| {}))
+    }
+
+    async fn post_mcp(relay: &Relay, token: Option<&str>, body: &str) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder().method("POST").uri(MCP_PATH).header("content-type", "application/json");
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let req = req.body(Body::from(body.to_string())).unwrap();
+        let resp = relay.router().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn the_mcp_gateway_answers_tools_list_with_a_registered_token() {
+        let relay = test_relay();
+        let room = room_id("bridge-token");
+        relay.register_mcp_token_hash(&mcp_token_hash("mcp-token"), &room);
+        let (status, body) = post_mcp(&relay, Some("mcp-token"), r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<&str> = body["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["list_permitted_notes", "read_note", "append_note", "get_write_status"]);
+        // The room came from the token hash, never from the URL or the body.
+        assert!(!body.to_string().contains(&room));
+    }
+
+    #[tokio::test]
+    async fn the_mcp_gateway_refuses_a_wrong_or_missing_token() {
+        let relay = test_relay();
+        relay.register_mcp_token_hash(&mcp_token_hash("mcp-token"), &room_id("bridge-token"));
+        let (_, wrong) = post_mcp(&relay, Some("not-the-token"), r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await;
+        assert_eq!(wrong["error"]["code"], crate::relmcp::rpc_code::UNAUTHORIZED);
+        let (_, none) = post_mcp(&relay, None, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await;
+        assert_eq!(none["error"]["code"], crate::relmcp::rpc_code::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_tools_call_with_no_bridge_online_fails_as_bridge_offline() {
+        let relay = test_relay();
+        relay.register_mcp_token_hash(&mcp_token_hash("mcp-token"), &room_id("bridge-token"));
+        let (_, body) = post_mcp(
+            &relay,
+            Some("mcp-token"),
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_permitted_notes","arguments":{}}}"#,
+        )
+        .await;
+        assert_eq!(body["error"]["code"], crate::relmcp::rpc_code::BRIDGE_OFFLINE);
+        assert_eq!(body["error"]["message"], "bridge_offline");
+    }
+
+    #[tokio::test]
+    async fn get_mcp_is_405_and_a_bad_body_is_a_parse_error() {
+        let relay = test_relay();
+        let req = Request::builder().method("GET").uri(MCP_PATH).body(Body::empty()).unwrap();
+        let resp = relay.router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let (_, body) = post_mcp(&relay, Some("mcp-token"), "this is not json").await;
+        assert_eq!(body["error"]["code"], crate::relmcp::rpc_code::PARSE_ERROR);
+    }
+
+    #[tokio::test]
+    async fn a_token_hash_registered_twice_is_replaced() {
+        let relay = test_relay();
+        relay.register_mcp_token_hash(&mcp_token_hash("old"), &room_id("a"));
+        relay.register_mcp_token_hash(&mcp_token_hash("old"), &room_id("b"));
+        assert_eq!(relay.mcp_room_for_hash(&mcp_token_hash("old")), Some(room_id("b")));
+        // A malformed hash is not registered.
+        relay.register_mcp_token_hash("not-a-hash", &room_id("c"));
+        assert_eq!(relay.mcp_room_for_hash("not-a-hash"), None);
+    }
 }

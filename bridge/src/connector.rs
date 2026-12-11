@@ -1,6 +1,8 @@
 //! The bridge's side of the relay (Go: internal/relay/connector.go): stay registered with it, and
 //! serve every plugin session it announces.
 
+use crate::musewrite::MuseWriteService;
+use crate::relmcp::{handle_mcp_control, mcp_token_frame};
 use crate::relay::{ACCEPT_PATH, BRIDGE_PATH, CLIENT_PATH, room_id};
 use crate::server::LogFn;
 use crate::server::transport::Transport;
@@ -18,6 +20,11 @@ pub type Unit = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// Handles one plugin session arriving through the relay: the socket and who it is.
 pub type ServeFn = Arc<dyn Fn(Transport, String) -> Unit + Send + Sync>;
 
+/// The bridge's Muse-write service, shared with the relay control connection
+/// so an `{"type":"mcp",...}` message can be answered (ADR 0025, table 3).
+/// `None` until the app wires one in.
+pub type McpService = Arc<Mutex<MuseWriteService>>;
+
 /// Pings keep NAT mappings and proxies (e.g. Cloudflare's idle timeout) from dropping us.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -33,13 +40,45 @@ pub async fn connect(cancel: CancellationToken, relay_base: String, token: Strin
     connect_room(cancel, relay_base, room_id(&token), serve, log).await;
 }
 
+/// Like `connect`, but the bridge also answers MCP tool calls arriving over
+/// the control connection (`{"type":"mcp",...}` -> `{"type":"mcp_result",...}`).
+/// `mcp_token_hash` is the hash of the bridge's MCP token, if the Bridge App
+/// has issued one: it is sent once per control connection so the relay can
+/// bind the hash to this room. `None` until the token-issuing screen exists
+/// (a later slice) — the dispatch path is wired, the registration is not yet
+/// sent, so no MCP call can reach the bridge until then.
+pub async fn connect_with_mcp(
+    cancel: CancellationToken,
+    relay_base: String,
+    token: String,
+    serve: ServeFn,
+    log: LogFn,
+    mcp: McpService,
+    mcp_token_hash: Option<String>,
+) {
+    connect_room_with_mcp(cancel, relay_base, room_id(&token), serve, log, Some(mcp), mcp_token_hash).await;
+}
+
 /// `connect` for a room id that is already known (one device's secret gives one room).
 pub async fn connect_room(cancel: CancellationToken, relay_base: String, room: String, serve: ServeFn, log: LogFn) {
+    connect_room_with_mcp(cancel, relay_base, room, serve, log, None, None).await;
+}
+
+/// Like `connect_room`, with an optional Muse-write service and MCP token hash.
+pub async fn connect_room_with_mcp(
+    cancel: CancellationToken,
+    relay_base: String,
+    room: String,
+    serve: ServeFn,
+    log: LogFn,
+    mcp: Option<McpService>,
+    mcp_token_hash: Option<String>,
+) {
     let base = relay_base.trim_end_matches('/').to_string();
     let mut backoff = Duration::from_secs(1);
     while !cancel.is_cancelled() {
         let started = Instant::now();
-        let err = connect_once(&cancel, &base, &room, &serve, &log).await;
+        let err = connect_once(&cancel, &base, &room, &serve, &log, mcp.as_ref(), mcp_token_hash.as_deref()).await;
         if cancel.is_cancelled() {
             return;
         }
@@ -55,7 +94,15 @@ pub async fn connect_room(cancel: CancellationToken, relay_base: String, room: S
     }
 }
 
-async fn connect_once(cancel: &CancellationToken, base: &str, room: &str, serve: &ServeFn, log: &LogFn) -> String {
+async fn connect_once(
+    cancel: &CancellationToken,
+    base: &str,
+    room: &str,
+    serve: &ServeFn,
+    log: &LogFn,
+    mcp: Option<&McpService>,
+    mcp_token_hash: Option<&str>,
+) -> String {
     let url = format!("{base}{BRIDGE_PATH}?room={room}");
     let mut ws = tokio::select! {
         r = tokio_tungstenite::connect_async_with_config(url, None, true) => match r {
@@ -65,6 +112,14 @@ async fn connect_once(cancel: &CancellationToken, base: &str, room: &str, serve:
         _ = cancel.cancelled() => return "cancelled".into(),
     };
     log(&format!("relay: connected to {base}"));
+    // Register this bridge's MCP token hash for the room, when one exists, so
+    // the relay can bind MCP calls to this room (ADR 0025 §3). The token
+    // itself never travels here — only its hash.
+    if let Some(hash) = mcp_token_hash {
+        if ws.send(Message::Text(mcp_token_frame(hash).into())).await.is_err() {
+            return "the relay closed the connection".into();
+        }
+    }
     // the relay answers pings, so a connection that has said nothing for two intervals is dead
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
@@ -88,19 +143,44 @@ async fn connect_once(cancel: &CancellationToken, base: &str, room: &str, serve:
                     Some(Ok(Message::Close(f))) => return format!("the relay closed the connection: {f:?}"),
                     Some(Ok(Message::Text(t))) => {
                         let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else { continue };
-                        let (Some("session"), Some(sid)) = (v["type"].as_str(), v["id"].as_str().filter(|s| !s.is_empty())) else { continue };
-                        let (u, serve, log, cancel) = (format!("{base}{ACCEPT_PATH}?room={room}&session={}", urlencode(sid)), serve.clone(), log.clone(), cancel.clone());
-                        let sid = sid.to_string();
-                        tokio::spawn(async move {
-                            let sc = tokio::select! {
-                                r = tokio_tungstenite::connect_async_with_config(u, None, true) => match r {
-                                    Ok((sc, _)) => sc,
-                                    Err(e) => return log(&format!("relay: accept {sid}: {e}")),
-                                },
-                                _ = cancel.cancelled() => return,
-                            };
-                            serve(Transport::from_tungstenite(sc), "relay".into()).await;
-                        });
+                        match v["type"].as_str() {
+                            Some("session") => {
+                                let Some(sid) = v["id"].as_str().filter(|s| !s.is_empty()) else { continue };
+                                let (u, serve, log, cancel) = (format!("{base}{ACCEPT_PATH}?room={room}&session={}", urlencode(sid)), serve.clone(), log.clone(), cancel.clone());
+                                let sid = sid.to_string();
+                                tokio::spawn(async move {
+                                    let sc = tokio::select! {
+                                        r = tokio_tungstenite::connect_async_with_config(u, None, true) => match r {
+                                            Ok((sc, _)) => sc,
+                                            Err(e) => return log(&format!("relay: accept {sid}: {e}")),
+                                        },
+                                        _ = cancel.cancelled() => return,
+                                    };
+                                    serve(Transport::from_tungstenite(sc), "relay".into()).await;
+                                });
+                            }
+                            // One MCP tool call from the relay (ADR 0025, table 3):
+                            // dispatch it against the Muse-write service and
+                            // send the `mcp_result` back on this same control
+                            // connection. No note text is logged here.
+                            Some("mcp") => {
+                                if let Some(svc) = mcp {
+                                    // Hold the lock only for the dispatch:
+                                    // a std MutexGuard is not Send, so it must
+                                    // not be held across the send below.
+                                    let reply = {
+                                        let mut svc = svc.lock().unwrap();
+                                        handle_mcp_control(&v, &mut svc).map(|r| r.to_string())
+                                    };
+                                    if let Some(reply) = reply {
+                                        if ws.send(Message::Text(reply.into())).await.is_err() {
+                                            return "the relay closed the connection".into();
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     Some(Ok(_)) => {}
                 }

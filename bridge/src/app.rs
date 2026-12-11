@@ -2,10 +2,11 @@
 //! is told, the ledger and its relay rooms, the status the app page shows, and `serve` itself.
 
 use crate::config::{Config, Store as ConfigStore};
-use crate::connector::{self, RoomSet, ServeFn};
+use crate::connector::{self, McpService, RoomSet, ServeFn};
 use crate::devices::{self, FileStore, Hooks, Registry, registry::PackageData};
 use crate::glyphs::{self, Font};
 use crate::history;
+use crate::musewrite::{MuseWriteService, NoteHistory};
 use crate::protocol::{self, Settings};
 use crate::provider::{Provider, claudecode, musecode};
 use crate::relay::room_id;
@@ -258,6 +259,17 @@ pub async fn serve() -> Result<(), String> {
     let ai = new_provider(&cfg)?;
     let (first, gap, total) = cfg.provider_timeouts();
     let notes = if cfg.history_chars() > 0 { Arc::new(history::Store::new(store.history_dir())) } else { Arc::new(history::Store::none()) };
+    // The Muse-write service (ADR 0025): one shared instance for the relay
+    // control connections, reading the same history store as the lasso ask
+    // flow. Permissions start empty (all Off) until the plugin sends its
+    // permitted-note list — that sync is a later slice — so live MCP calls
+    // fail as `not_permitted` until then. No MCP token hash is sent yet: the
+    // Bridge App token-issuing screen is a later slice, and no new secret is
+    // added to the config here.
+    let muse_write: McpService = Arc::new(Mutex::new(MuseWriteService::new({
+        let history: Arc<dyn NoteHistory> = notes.clone();
+        history
+    })));
     let shared = Arc::new(Mutex::new(loaded));
     let (cfg_for_settings, store_for_settings, log_for_settings) = (shared.clone(), store.clone(), log.clone());
     let (cfg_for_set, store_for_set) = (shared.clone(), store.clone());
@@ -358,7 +370,7 @@ pub async fn serve() -> Result<(), String> {
             })
         };
         for relay in cfg.relays() {
-            tokio::spawn(connector::connect(cancel.clone(), relay, cfg.token.clone(), serve_fn.clone(), log.clone()));
+            tokio::spawn(connector::connect_with_mcp(cancel.clone(), relay, cfg.token.clone(), serve_fn.clone(), log.clone(), muse_write.clone(), None));
         }
     }
     if let (Some(identity), Some(l)) = (lan_identity, cfg.lan.clone()) {

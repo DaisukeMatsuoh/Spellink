@@ -429,6 +429,15 @@ pub trait NoteHistory: Send + Sync {
     fn recent(&self, note_id: &str, max_chars: i64) -> Vec<(String, String)>;
 }
 
+/// The bridge's on-disk history (`history::Store`) as a `NoteHistory`, so the
+/// app can share one store between the lasso ask flow and the Muse-write
+/// service. A damaged transcript line is skipped by the store itself.
+impl NoteHistory for crate::history::Store {
+    fn recent(&self, note_id: &str, max_chars: i64) -> Vec<(String, String)> {
+        self.recent(note_id, max_chars).unwrap_or_default().into_iter().map(|t| (t.q, t.a)).collect()
+    }
+}
+
 /// What `read_note` returns: bridge history only.
 #[derive(Debug, Clone)]
 pub struct ReadNote {

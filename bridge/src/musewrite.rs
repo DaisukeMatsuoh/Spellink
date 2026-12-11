@@ -11,26 +11,33 @@
 //!
 //! # What is (and is not) stored
 //!
-//! Invariant I4: the bridge never logs or stores note text outside the in-memory queue
-//! that has to deliver it. A queued write holds its text in memory only so the plugin
-//! can write it; `log_line` and every error/status value carry only the tool name, the
-//! result, the time, and the text *length*. Nothing in this module writes note text to
-//! a log, a file, or a status value.
+//! Invariant I4: the bridge never logs or stores note text outside the queue
+//! that has to deliver it — and, since this slice, the queue's own private
+//! on-disk snapshot (`muse-writes.json`, mode 0600 in the config directory,
+//! `musewrite_store::MuseWriteStore`). The snapshot holds a queued write's
+//! text so a restart can still deliver it; it is never logged, and the relay
+//! still never stores note text (I5). `log_line` and every error/status value
+//! carry only the tool name, the result, the time, and the text *length*.
 //!
-//! Invariant I5: the queue lives only in the bridge. `BridgeStops` is a no-op on the
-//! in-memory tables (the document's note h): a real restart loses the memory-only queue
-//! and a later `get_write_status` answers `unknown_write`. Whether the queue is reloaded
-//! from disk after a restart is still undecided (muse-write.md ❓4) and is not
-//! implemented here.
+//! Invariant I5: the queue lives only in the bridge. `BridgeStops` used to
+//! lose the memory-only queue (the document's note h); since this slice the
+//! queue and the permission list are reloaded from disk on restart
+//! (muse-write.md ❓4, decided: reload, from `muse-writes.json`). A write
+//! that was mid-delivery goes back to Queued (W6); a write that was still
+//! Checking is never written to disk, so it is simply gone. Expired queued
+//! writes (7 days, ❓1) fail as `expired` on load, and terminal writes older
+//! than 24 h or beyond 16 are forgotten on load (W8/W12).
 //!
 //! # Proposed values (❓ in muse-write.md)
 //!
 //! The numbers below are the spec's *proposals*, not agreed decisions. They are named
 //! constants so a decision changes one line, and the comments say so.
 
-use std::collections::{HashMap, VecDeque};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Proposed: a write's text is at most 2000 characters (muse-write.md ❓2).
 pub const MAX_TEXT_CHARS: usize = 2000;
@@ -48,6 +55,32 @@ pub const TERMINAL_RETENTION_HOURS: u64 = 24;
 pub const TERMINAL_MAX: usize = 16;
 /// Proposed: the plugin SDK call times out after 60 s (muse-write.md, SDK row).
 pub const SDK_TIMEOUT_SECS: u64 = 60;
+/// The on-disk snapshot format version (`muse-writes.json`). A file with
+/// another version is refused, not guessed at.
+pub const SNAPSHOT_VERSION: u32 = 1;
+/// The most writes a snapshot may hold. The queue and the terminal list are
+/// bounded by the service itself (16 terminal writes, plus queued ones), so
+/// a file far beyond this is corrupt, not a big queue.
+pub const MAX_PERSISTED_WRITES: usize = 512;
+/// The most notes a snapshot may hold permission for.
+pub const MAX_PERSISTED_NOTES: usize = 512;
+/// A timestamp more than this far in the future is not a clock skew, it is a
+/// corrupt record (the load skips it).
+pub const MAX_FUTURE_SKEW_SECS: i64 = 3600;
+
+/// Unix seconds for a `SystemTime` (0 for a time before the epoch, which a
+/// record never has).
+fn unix_secs(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+fn time_from_unix(secs: i64) -> SystemTime {
+    if secs <= 0 {
+        UNIX_EPOCH
+    } else {
+        UNIX_EPOCH + Duration::from_secs(secs as u64)
+    }
+}
 
 /// A note id, and a write id, are 1–128 characters with no control characters.
 /// The exact character set is still undecided (muse-write.md ❓); this is the
@@ -431,11 +464,35 @@ impl WriteFailure {
             WriteFailure::WriteFailed(_) => "write_failed",
         }
     }
+
+    /// The reason code, and the plugin's detail for a `write_failed` (a
+    /// short error string, never note text), as the snapshot stores them.
+    fn encode(&self) -> (&'static str, Option<String>) {
+        match self {
+            WriteFailure::WriteFailed(detail) => ("write_failed", Some(detail.chars().take(256).collect())),
+            other => (other.as_str(), None),
+        }
+    }
+
+    /// Parses a stored reason. Unknown codes and over-long details are
+    /// refused, so a damaged file cannot smuggle a new failure kind in.
+    fn decode(reason: &str, detail: Option<&str>) -> Option<WriteFailure> {
+        match (reason, detail) {
+            ("not_permitted", None) => Some(WriteFailure::NotPermitted),
+            ("bad_request", None) => Some(WriteFailure::BadRequest),
+            ("note_not_found", None) => Some(WriteFailure::NoteNotFound),
+            ("expired", None) => Some(WriteFailure::Expired),
+            ("write_failed", Some(d)) if d.chars().count() <= 256 => Some(WriteFailure::WriteFailed(d.to_string())),
+            _ => None,
+        }
+    }
 }
 
-/// One write, held in the bridge's in-memory queue. `text` is held only in
-/// memory so the plugin can write it (I4); it is never logged or returned in
-/// a status value.
+/// One write, held in the bridge's queue. `text` is held in memory so the
+/// plugin can write it, and in the private on-disk snapshot so a restart can
+/// still deliver it (I4, see the module docs); it is never logged or
+/// returned in a status value. Times are wall-clock (`SystemTime`) so they
+/// survive a restart — `Instant` cannot be stored.
 #[derive(Debug)]
 struct WriteRecord {
     note_id: String,
@@ -443,8 +500,8 @@ struct WriteRecord {
     state: WriteState,
     attempts: u32,
     reason: Option<WriteFailure>,
-    queued_at: Instant,
-    terminal_since: Option<Instant>,
+    queued_at: SystemTime,
+    terminal_since: Option<SystemTime>,
 }
 
 /// What `append_note` / a duplicate call returns: the write's state, never
@@ -500,6 +557,98 @@ pub struct ReadNote {
     pub full_text_available: bool,
 }
 
+impl WriteState {
+    fn from_str(s: &str) -> Option<WriteState> {
+        match s {
+            "queued" => Some(WriteState::Queued),
+            "delivering" => Some(WriteState::Delivering),
+            "written" => Some(WriteState::Written),
+            "failed" => Some(WriteState::Failed),
+            "cancelled" => Some(WriteState::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+impl PermissionState {
+    fn from_str(s: &str) -> Option<PermissionState> {
+        match s {
+            "off" => Some(PermissionState::Off),
+            "on" => Some(PermissionState::On),
+            "suspended" => Some(PermissionState::Suspended),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The on-disk snapshot (`muse-writes.json`, mode 0600)
+// ---------------------------------------------------------------------------
+
+/// One permission entry in the snapshot. `state` is the `as_str` spelling;
+/// `pending_grant` is the P1/P6 record of a grant that arrived while the
+/// note was suspended.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionEntry {
+    pub note_id: String,
+    pub state: String,
+    pub pending_grant: bool,
+}
+
+/// One write in the snapshot. `text` is the queued write's text: it has to
+/// be stored so a restart can still deliver it (see the module docs), and
+/// it is stored only here, in the private snapshot file — never in a log.
+/// `reason` / `reason_detail` are the `WriteFailure::encode` pair.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WriteEntry {
+    pub write_id: String,
+    pub note_id: String,
+    pub text: String,
+    pub state: String,
+    pub attempts: u32,
+    pub reason: Option<String>,
+    pub reason_detail: Option<String>,
+    pub queued_at: i64,
+    pub terminal_since: Option<i64>,
+}
+
+/// The whole snapshot: the permission list, the queue (per-note FIFO order
+/// in `queues`), and the terminal writes a `get_write_status` may still ask
+/// about. A write that was Checking is never written here — it is transient
+/// within one `append_note` call — and `NoWrite` is the absence of a record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MuseWriteSnapshot {
+    pub version: u32,
+    pub kill_switch: bool,
+    pub permissions: Vec<PermissionEntry>,
+    pub writes: Vec<WriteEntry>,
+    pub queues: HashMap<String, Vec<String>>,
+}
+
+/// What a load found, in counts only — never note text, and never a write
+/// id list (the summary is safe to log).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestoreReport {
+    pub loaded_writes: usize,
+    pub loaded_permissions: usize,
+    pub expired_queued: usize,
+    pub dropped_terminal: usize,
+    pub skipped: usize,
+    pub kill_switch: bool,
+}
+
+impl RestoreReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "muse writes: restored {} write(s) and {} permission(s) (kill switch {}); {} queued write(s) expired, {} terminal write(s) dropped, {} record(s) skipped",
+            self.loaded_writes, self.loaded_permissions, if self.kill_switch { "on" } else { "off" }, self.expired_queued, self.dropped_terminal, self.skipped
+        )
+    }
+}
+
 /// The bridge side of the four MCP tools (muse-write.md, "道具"): validation
 /// and queueing only. The relay and the plugin are outside this module.
 pub struct MuseWriteService {
@@ -511,15 +660,303 @@ pub struct MuseWriteService {
     terminal_order: VecDeque<String>,
     permissions: PermissionTable,
     history: Arc<dyn NoteHistory>,
+    /// Where the snapshot lives, when the bridge wired one up (`app::serve`).
+    /// `None` in tests and in callers that do not want disk writes: then the
+    /// service is memory-only, exactly as before this slice.
+    store_path: Option<PathBuf>,
+    /// The last save failure, if any, so a caller can log it instead of
+    /// silently losing the queue.
+    last_save_error: Option<String>,
+}
+
+impl std::fmt::Debug for MuseWriteService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MuseWriteService")
+            .field("writes", &self.writes.len())
+            .field("queues", &self.queues.len())
+            .field("terminal", &self.terminal_order.len())
+            .field("kill_switch", &self.permissions.kill_switch)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MuseWriteService {
     pub fn new(history: Arc<dyn NoteHistory>) -> Self {
-        MuseWriteService { writes: HashMap::new(), queues: HashMap::new(), terminal_order: VecDeque::new(), permissions: PermissionTable::new(), history }
+        MuseWriteService { writes: HashMap::new(), queues: HashMap::new(), terminal_order: VecDeque::new(), permissions: PermissionTable::new(), history, store_path: None, last_save_error: None }
+    }
+
+    /// Wires the on-disk snapshot up (called once, by `app::serve`, after
+    /// the snapshot is loaded). Does not write anything by itself.
+    pub fn set_store(&mut self, path: PathBuf) {
+        self.store_path = Some(path);
+    }
+
+    /// The last save failure, if the last `persist` failed.
+    pub fn last_save_error(&self) -> Option<&str> {
+        self.last_save_error.as_deref()
+    }
+
+    /// Writes the current snapshot to the wired store, if any. A service
+    /// with no store is a no-op, so tests stay memory-only.
+    pub fn save_now(&mut self) -> Result<(), String> {
+        let Some(path) = self.store_path.clone() else { return Ok(()) };
+        crate::musewrite_store::save_snapshot(&path, &self.snapshot())
+    }
+
+    /// Best-effort save after a mutation: a failure is recorded in
+    /// `last_save_error` rather than bubbling up into the tool call, so a
+    /// disk error cannot turn a queued write into a failed one.
+    fn persist(&mut self) {
+        match self.save_now() {
+            Ok(()) => self.last_save_error = None,
+            Err(e) => self.last_save_error = Some(e),
+        }
+    }
+
+    /// The current state as a snapshot. Terminal writes beyond the 16-item
+    /// cap are not written (they would be swept on load anyway).
+    pub fn snapshot(&self) -> MuseWriteSnapshot {
+        let permissions = self
+            .permissions
+            .notes
+            .iter()
+            .map(|(id, p)| PermissionEntry { note_id: id.clone(), state: p.state.as_str().to_string(), pending_grant: p.pending_grant })
+            .collect::<Vec<_>>();
+        let mut writes: Vec<WriteEntry> = self
+            .writes
+            .iter()
+            .map(|(id, r)| {
+                let (reason, reason_detail) = r.reason.as_ref().map_or((None, None), |f| {
+                    let (code, detail) = f.encode();
+                    (Some(code.to_string()), detail)
+                });
+                WriteEntry {
+                    write_id: id.clone(),
+                    note_id: r.note_id.clone(),
+                    text: r.text.clone(),
+                    state: r.state.as_str().to_string(),
+                    attempts: r.attempts,
+                    reason,
+                    reason_detail,
+                    queued_at: unix_secs(r.queued_at),
+                    terminal_since: r.terminal_since.map(unix_secs),
+                }
+            })
+            .collect();
+        writes.sort_by(|a, b| a.queued_at.cmp(&b.queued_at).then(a.write_id.cmp(&b.write_id)));
+        let queues = self.queues.iter().map(|(note, q)| (note.clone(), q.iter().cloned().collect())).collect();
+        MuseWriteSnapshot { version: SNAPSHOT_VERSION, kill_switch: self.permissions.kill_switch, permissions, writes, queues }
+    }
+
+    /// Rebuilds a service from a snapshot, applying the retention the spec
+    /// proposes (❓1/❓3): queued writes older than 7 days fail as `expired`,
+    /// terminal writes older than 24 h or beyond 16 are forgotten, and a
+    /// write that was mid-delivery goes back to Queued (W6). Records that
+    /// fail validation are skipped and counted, never trusted — a damaged
+    /// file loses its bad records, not the whole queue. The snapshot's
+    /// version is the one thing that fails the whole load: an unknown
+    /// version is refused, not guessed at.
+    pub fn restore(snapshot: MuseWriteSnapshot, history: Arc<dyn NoteHistory>) -> Result<(MuseWriteService, RestoreReport), String> {
+        if snapshot.version != SNAPSHOT_VERSION {
+            return Err(format!("muse-writes snapshot version {} is not supported (want {SNAPSHOT_VERSION})", snapshot.version));
+        }
+        let now = SystemTime::now();
+        let now_unix = unix_secs(now);
+        let queue_cutoff = now_unix - (QUEUE_RETENTION_DAYS as i64) * 24 * 3600;
+        let terminal_cutoff = now_unix - (TERMINAL_RETENTION_HOURS as i64) * 3600;
+        let mut service = MuseWriteService::new(history);
+        let mut report = RestoreReport::default();
+        report.kill_switch = snapshot.kill_switch;
+
+        // Permissions first: the queue's writes are only useful for notes the
+        // bridge still knows about, and the kill switch shapes their states.
+        let mut seen_notes: HashSet<String> = HashSet::new();
+        for entry in snapshot.permissions.into_iter().take(MAX_PERSISTED_NOTES + 1) {
+            if report.loaded_permissions >= MAX_PERSISTED_NOTES || !valid_id(&entry.note_id) || !seen_notes.insert(entry.note_id.clone()) {
+                report.skipped += 1;
+                continue;
+            }
+            let Some(state) = PermissionState::from_str(&entry.state) else {
+                report.skipped += 1;
+                continue;
+            };
+            service.permissions.notes.insert(entry.note_id, Permission { state, pending_grant: entry.pending_grant });
+            report.loaded_permissions += 1;
+        }
+        if snapshot.kill_switch {
+            service.permissions.kill_switch = true;
+            for p in service.permissions.notes.values_mut() {
+                if p.state == PermissionState::On {
+                    p.state = PermissionState::Suspended;
+                    p.pending_grant = true;
+                }
+            }
+        }
+
+        let mut seen_writes: HashSet<String> = HashSet::new();
+        let mut terminal: Vec<(i64, String)> = Vec::new();
+        for entry in snapshot.writes.into_iter() {
+            if report.loaded_writes + report.expired_queued + report.dropped_terminal >= MAX_PERSISTED_WRITES {
+                report.skipped += 1;
+                continue;
+            }
+            let Some(mut state) = WriteState::from_str(&entry.state) else {
+                report.skipped += 1;
+                continue;
+            };
+            if !valid_id(&entry.write_id) || !valid_id(&entry.note_id) || !seen_writes.insert(entry.write_id.clone()) {
+                report.skipped += 1;
+                continue;
+            }
+            let text_chars = entry.text.chars().count();
+            if text_chars == 0 || text_chars > MAX_TEXT_CHARS || entry.attempts > MAX_ATTEMPTS {
+                report.skipped += 1;
+                continue;
+            }
+            if entry.queued_at < now_unix - 30 * 24 * 3600 || entry.queued_at > now_unix + MAX_FUTURE_SKEW_SECS {
+                report.skipped += 1;
+                continue;
+            }
+            let reason = match entry.reason.as_deref() {
+                None => None,
+                Some(code) => match WriteFailure::decode(code, entry.reason_detail.as_deref()) {
+                    Some(f) => Some(f),
+                    None => {
+                        report.skipped += 1;
+                        continue;
+                    }
+                },
+            };
+            let terminal_since = entry.terminal_since.map(time_from_unix);
+            if let Some(t) = terminal_since {
+                if t < time_from_unix(entry.queued_at) || unix_secs(t) > now_unix + MAX_FUTURE_SKEW_SECS {
+                    report.skipped += 1;
+                    continue;
+                }
+            }
+            // A write that was mid-delivery when the bridge stopped goes back
+            // to the queue (W6); written strokes are not rolled back.
+            if state == WriteState::Delivering {
+                state = WriteState::Queued;
+            }
+            // Retention (W8): a queued write older than 7 days fails.
+            if state == WriteState::Queued && entry.queued_at < queue_cutoff {
+                state = WriteState::Failed;
+                service.writes.insert(
+                    entry.write_id.clone(),
+                    WriteRecord {
+                        note_id: entry.note_id.clone(),
+                        text: entry.text.clone(),
+                        state,
+                        attempts: entry.attempts,
+                        reason: Some(WriteFailure::Expired),
+                        queued_at: time_from_unix(entry.queued_at),
+                        terminal_since: Some(now),
+                    },
+                );
+                terminal.push((now_unix, entry.write_id.clone()));
+                report.expired_queued += 1;
+                continue;
+            }
+            // Retention (W12): terminal writes older than 24 h are forgotten.
+            if state.is_terminal() {
+                let since = terminal_since.unwrap_or_else(|| time_from_unix(entry.queued_at));
+                if unix_secs(since) < terminal_cutoff {
+                    report.dropped_terminal += 1;
+                    continue;
+                }
+                terminal.push((unix_secs(since), entry.write_id.clone()));
+            }
+            service.writes.insert(
+                entry.write_id.clone(),
+                WriteRecord { note_id: entry.note_id.clone(), text: entry.text.clone(), state, attempts: entry.attempts, reason, queued_at: time_from_unix(entry.queued_at), terminal_since },
+            );
+            report.loaded_writes += 1;
+        }
+        // Beyond 16 terminal writes, the oldest are forgotten first (W12).
+        terminal.sort();
+        if terminal.len() > TERMINAL_MAX {
+            let drop = terminal.len() - TERMINAL_MAX;
+            for (_, id) in terminal.drain(..drop) {
+                service.writes.remove(&id);
+                report.dropped_terminal += 1;
+                report.loaded_writes = report.loaded_writes.saturating_sub(1);
+            }
+        }
+        service.terminal_order = terminal.into_iter().map(|(_, id)| id).collect();
+        // Rebuild the per-note FIFO queues from the snapshot's order, then
+        // append any queued write the snapshot's queue list missed, oldest
+        // first, so no queued write is stranded without a queue.
+        let mut queued: Vec<(i64, String, String)> = service
+            .writes
+            .iter()
+            .filter(|(_, r)| r.state == WriteState::Queued)
+            .map(|(id, r)| (unix_secs(r.queued_at), id.clone(), r.note_id.clone()))
+            .collect();
+        queued.sort();
+        let mut in_queue: HashSet<String> = HashSet::new();
+        for (note, ids) in &snapshot.queues {
+            let mut q: VecDeque<String> = VecDeque::new();
+            for id in ids {
+                if let Some(r) = service.writes.get(id) {
+                    if r.state == WriteState::Queued && r.note_id == *note && in_queue.insert(id.clone()) {
+                        q.push_back(id.clone());
+                    }
+                }
+            }
+            if !q.is_empty() {
+                service.queues.insert(note.clone(), q);
+            }
+        }
+        for (_, id, note) in queued {
+            if in_queue.insert(id.clone()) {
+                service.queues.entry(note).or_default().push_back(id);
+            }
+        }
+        Ok((service, report))
     }
 
     pub fn permissions(&mut self) -> &mut PermissionTable {
         &mut self.permissions
+    }
+
+    /// P1: grant a note, then save the snapshot.
+    pub fn grant_note(&mut self, note_id: &str) -> PermissionState {
+        let out = self.permissions.grant(note_id);
+        self.persist();
+        out
+    }
+
+    /// P1: revoke a note, then save the snapshot.
+    pub fn revoke_note(&mut self, note_id: &str) -> PermissionState {
+        let out = self.permissions.revoke(note_id);
+        self.persist();
+        out
+    }
+
+    /// P2 for every note: the Bridge App kill switch on, then save.
+    pub fn kill_switch_on(&mut self) {
+        self.permissions.kill_on_all();
+        self.persist();
+    }
+
+    /// P6 for every note: the Bridge App kill switch off, then save.
+    pub fn kill_switch_off(&mut self) {
+        self.permissions.kill_off_all();
+        self.persist();
+    }
+
+    /// P5 for every note: the MCP token was rotated, then save.
+    pub fn token_rotated_all(&mut self) {
+        self.permissions.token_rotated_all();
+        self.persist();
+    }
+
+    /// P3: the note was deleted on the device (see `note_deleted` below).
+    pub fn note_deleted_perm(&mut self, note_id: &str) -> PermissionState {
+        let out = self.permissions.note_deleted(note_id);
+        self.persist();
+        out
     }
 
     fn status_of(&self, write_id: &str) -> Option<WriteStatus> {
@@ -536,7 +973,14 @@ impl MuseWriteService {
     /// Applies one table-1 event to a write, running the action the cell names.
     /// Returns the write's state afterwards (or `None` for an unknown id,
     /// except `MuseCall`, which creates the record — use `append_note` for that).
+    /// Applies one table-1 event to a write, then saves the snapshot.
     pub fn event(&mut self, write_id: &str, event: WriteEvent) -> Option<WriteStatus> {
+        let out = self.event_inner(write_id, event);
+        self.persist();
+        out
+    }
+
+    fn event_inner(&mut self, write_id: &str, event: WriteEvent) -> Option<WriteStatus> {
         let (state, attempts) = {
             let r = self.writes.get(write_id)?;
             (r.state, r.attempts)
@@ -556,7 +1000,7 @@ impl MuseWriteService {
         if let Some(r) = self.writes.get_mut(write_id) {
             r.state = next;
             if next.is_terminal() {
-                r.terminal_since = Some(Instant::now());
+                r.terminal_since = Some(SystemTime::now());
                 if !self.terminal_order.contains(&write_id.to_string()) {
                     self.terminal_order.push_back(write_id.to_string());
                 }
@@ -587,7 +1031,14 @@ impl MuseWriteService {
 
     /// `append_note` (W1–W4): validates, then queues. A duplicate id returns
     /// the existing write's status and touches nothing (W2, I1/I6).
+    /// `append_note` (W1–W4): validates, then queues, then saves the snapshot.
     pub fn append_note(&mut self, write_id: &str, note_id: &str, text: &str) -> WriteStatus {
+        let out = self.append_note_inner(write_id, note_id, text);
+        self.persist();
+        out
+    }
+
+    fn append_note_inner(&mut self, write_id: &str, note_id: &str, text: &str) -> WriteStatus {
         if self.writes.contains_key(write_id) {
             // W2: duplicate.
             let _ = self.event(write_id, WriteEvent::MuseCallRepeats);
@@ -605,7 +1056,7 @@ impl MuseWriteService {
         debug_assert_eq!((next, action), (WriteState::Checking, "W1"));
         self.writes.insert(
             write_id.to_string(),
-            WriteRecord { note_id: note_id.to_string(), text: text.to_string(), state: WriteState::Checking, attempts: 0, reason: None, queued_at: Instant::now(), terminal_since: None },
+            WriteRecord { note_id: note_id.to_string(), text: text.to_string(), state: WriteState::Checking, attempts: 0, reason: None, queued_at: SystemTime::now(), terminal_since: None },
         );
         // P4 + W3/W4: permission, then queue or fail.
         if !self.permissions.allows_write(note_id) {
@@ -614,7 +1065,7 @@ impl MuseWriteService {
             let r = self.writes.get_mut(write_id).expect("just created");
             r.state = next;
             r.reason = Some(WriteFailure::NotPermitted);
-            r.terminal_since = Some(Instant::now());
+            r.terminal_since = Some(SystemTime::now());
             self.terminal_order.push_back(write_id.to_string());
             return self.status_of(write_id).expect("just created");
         }
@@ -732,11 +1183,17 @@ impl MuseWriteService {
     /// The caller passes the retention (7 days in the spec, ❓1); tests pass
     /// `Duration::ZERO` to expire everything.
     pub fn expire_queued(&mut self, older_than: Duration) -> Vec<String> {
-        let now = Instant::now();
+        let out = self.expire_queued_inner(older_than);
+        self.persist();
+        out
+    }
+
+    fn expire_queued_inner(&mut self, older_than: Duration) -> Vec<String> {
+        let now = SystemTime::now();
         let expired: Vec<String> = self
             .writes
             .iter()
-            .filter(|(_, r)| r.state == WriteState::Queued && now.duration_since(r.queued_at) >= older_than)
+            .filter(|(_, r)| r.state == WriteState::Queued && now.duration_since(r.queued_at).unwrap_or(Duration::ZERO) >= older_than)
             .map(|(id, _)| id.clone())
             .collect();
         for id in &expired {
@@ -751,11 +1208,16 @@ impl MuseWriteService {
     /// W12: forget terminal writes older than `max_age`, and any beyond
     /// `max_count` (oldest first). The spec proposes 24 h / 16 items (❓3).
     pub fn sweep_terminal(&mut self, max_age: Duration, max_count: usize) {
-        let now = Instant::now();
+        self.sweep_terminal_inner(max_age, max_count);
+        self.persist();
+    }
+
+    fn sweep_terminal_inner(&mut self, max_age: Duration, max_count: usize) {
+        let now = SystemTime::now();
         let mut forget: Vec<String> = Vec::new();
         for id in &self.terminal_order {
             let Some(r) = self.writes.get(id) else { continue };
-            if r.state.is_terminal() && r.terminal_since.map_or(false, |t| now.duration_since(t) >= max_age) {
+            if r.state.is_terminal() && r.terminal_since.map_or(false, |t| now.duration_since(t).unwrap_or(Duration::ZERO) >= max_age) {
                 forget.push(id.clone());
             }
         }
@@ -786,7 +1248,7 @@ impl MuseWriteService {
                 if r.state == WriteState::Cancelled {
                     r.state = WriteState::Failed;
                     r.reason = Some(WriteFailure::NoteNotFound);
-                    r.terminal_since = Some(Instant::now());
+                    r.terminal_since = Some(SystemTime::now());
                     if !self.terminal_order.contains(&id) {
                         self.terminal_order.push_back(id.clone());
                     }
@@ -794,6 +1256,7 @@ impl MuseWriteService {
             }
         }
         self.queues.remove(note_id);
+        self.persist();
     }
 
     /// The queue retention, in one place, for callers that pass the spec's

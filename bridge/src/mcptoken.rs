@@ -146,7 +146,7 @@ pub fn mcp_admin(service: McpService, store: TokenStore, initial_token: Option<S
             drop(held);
             let _ = hash_tx.send(Some(hash));
             // P5: a new token means permission must be granted again.
-            service.lock().unwrap().permissions().token_rotated_all();
+            service.lock().unwrap().token_rotated_all();
             Ok(token)
         })
     };
@@ -181,9 +181,9 @@ pub fn mcp_admin(service: McpService, store: TokenStore, initial_token: Option<S
         Arc::new(move |on: bool| {
             let mut svc = service.lock().unwrap();
             if on {
-                svc.permissions().kill_on_all();
+                svc.kill_switch_on();
             } else {
-                svc.permissions().kill_off_all();
+                svc.kill_switch_off();
             }
         })
     };

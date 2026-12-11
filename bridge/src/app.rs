@@ -263,11 +263,22 @@ pub async fn serve() -> Result<(), String> {
     // control connections, reading the same history store as the lasso ask
     // flow. Permissions start empty (all Off) until the plugin sends its
     // permitted-note list — that sync is a later slice — so live MCP calls
-    // fail as `not_permitted` until then.
-    let muse_write: McpService = Arc::new(Mutex::new(MuseWriteService::new({
-        let history: Arc<dyn NoteHistory> = notes.clone();
-        history
-    })));
+    // fail as `not_permitted` until then. The queue and the permission list
+    // are reloaded from the private snapshot on disk when one exists
+    // (muse-write.md ❓4, decided: reload); a damaged snapshot is logged
+    // and the bridge starts empty, so the owner grants permission again.
+    let muse_history: Arc<dyn NoteHistory> = notes.clone();
+    let muse_write: McpService = Arc::new(Mutex::new(MuseWriteService::new(muse_history.clone())));
+    let write_store = crate::musewrite_store::MuseWriteStore::new(store.muse_writes_file());
+    match write_store.load(muse_history) {
+        Ok(Some((loaded, report))) => {
+            log(&report.summary());
+            *muse_write.lock().unwrap() = loaded;
+        }
+        Ok(None) => {}
+        Err(e) => log(&format!("muse writes: {e}; starting with an empty queue and no permissions")),
+    }
+    muse_write.lock().unwrap().set_store(write_store.file().to_path_buf());
     // The Bridge App MCP token screen (ADR 0025 §3): the token the owner
     // issued, if any, and the channel the relay connections watch for its
     // hash, so an issued, rotated or revoked token reaches the relay while

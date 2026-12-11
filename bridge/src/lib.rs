@@ -19,6 +19,7 @@ pub mod localguard;
 pub mod measure;
 pub mod mcptoken;
 pub mod musewrite;
+pub mod musewrite_store;
 pub mod names;
 pub mod namesproto;
 pub mod probe;

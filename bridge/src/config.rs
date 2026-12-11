@@ -495,6 +495,11 @@ impl Store {
     pub fn mcp_token_file(&self) -> PathBuf {
         self.dir.join("mcp.token")
     }
+    /// Holds the Muse-write queue and permission list (ADR 0025, muse-write.md
+    /// ❓4, decided: reload from disk on restart), mode 0600.
+    pub fn muse_writes_file(&self) -> PathBuf {
+        self.dir.join("muse-writes.json")
+    }
 
     /// The command line's token, creating it (mode 0600, 32 random bytes) the first time.
     pub fn admin_token(&self) -> Result<String, String> {
@@ -867,6 +872,13 @@ mod tests {
         let (_d, s) = store();
         let f = s.devices_file();
         assert_eq!((f.parent().unwrap(), f.file_name().unwrap()), (s.dir(), std::ffi::OsStr::new("devices.json")));
+    }
+
+    #[test]
+    fn the_muse_writes_snapshot_file_lives_in_the_config_directory() {
+        let (_d, s) = store();
+        let f = s.muse_writes_file();
+        assert_eq!((f.parent().unwrap(), f.file_name().unwrap()), (s.dir(), std::ffi::OsStr::new("muse-writes.json")));
     }
 
     #[test]

@@ -88,13 +88,13 @@
 | W2 | 重複した ID: 既存の書き込みの結果（`written` / `failed` / `cancelled` / `queued` / `delivering` の状態）を返す。既存の書き込みには触れない | 実装済み（2026-12-11。`bridge/src/musewrite.rs` の `MuseWriteService`、単体テストまで。実機未確認） | — |
 | W3 | 検証に通った: キューに入れる。Muse への返り値は、`queued` と、書き込みの ID である | 実装済み（2026-12-11。`bridge/src/musewrite.rs` の `MuseWriteService`、単体テストまで。実機未確認） | — |
 | W4 | 検証に通らなかった: `failed`（理由つき）にする。理由は、`not_permitted` / `bad_request` / `note_not_found` のどれかである。文章は、キューに入れない | 実装済み（2026-12-11。`bridge/src/musewrite.rs` の `MuseWriteService`、単体テストまで。実機未確認） | — |
-| W5 | 配送を始める: プラグインに、`museWrite` のフレーム（ID・ノート ID・文章）を送る。試行回数を 1 増やす | 一部実装済み（2026-12-11。`DeliveryFrame` を作り、試行回数を増やすところまで `bridge/src/musewrite.rs`。プラグインへの実配送は未実装で、フレームの送り先の列はこれから） | — |
-| W6 | 配送中に、端末が離れた: キューに戻る。書いた分は、巻き戻さない。プラグインが、書いた分を、次につないだときに、ブリッジに知らせる | 実装済み（2026-12-11。`bridge/src/musewrite.rs` の `plugin_leaves`、再起動で Delivering が Queued に戻るのも同じ扱い。プラグインからの実通知は未確認） | — |
-| W7 | 取り消す: キューにあれば、キューから外す。配送中であれば、プラグインに、取り消しを送る。書いた分は残す（巻き戻さない） | 一部実装済み（2026-12-11。キューから外すところまで `bridge/src/musewrite.rs` の `cancel`。`museWriteCancel` の実送信は未実装） | — |
+| W5 | 配送を始める: プラグインに、`museWrite` のフレーム（ID・ノート ID・文章）を送る。試行回数を 1 増やす | 実装済み（2026-12-12。プラグインが設定画面の接続で `museReady`（開いているノート）を送ると、セッションが `plugin_ready(note)` を呼び、返ってきた `DeliveryFrame` を `museWrite` として送る。許可がなければ何も送らない。プラグインは追記の配置を `museWriteLayout` で返し、ブリッジは `valid_layout` で検査して `composed_layout`＋`Composer::new(font, layout, seed_from(write_id))` で文章を描き、`line`（`seq` 付き）・`done` フレームをラッソの回答と同じ形で流す。フォントがないときは `provider_failed` にはせず、ack 相当の失敗（W10/W11）として扱い、`error`（`no_handwriting_data`）を送ってプラグインに終わりを知らせる。単体・統合テストまで） | — |
+| W6 | 配送中に、端末が離れた: キューに戻る。書いた分は、巻き戻さない。プラグインが、書いた分を、次につないだときに、ブリッジに知らせる | 実装済み（2026-12-11。`bridge/src/musewrite.rs` の `plugin_leaves`、再起動で Delivering が Queued に戻るのも同じ扱い。2026-12-12: セッションの終了時に配送中の書き込みへ `plugin_leaves` を呼ぶところまで実装し、統合テストまで。プラグインがノートが閉じたことを知らせるのは、ack `ok=false`・理由 `note_closed` で、ブリッジは WriteFails（W10/W11）として再試行扱いにする。書いた分は残す） | — |
+| W7 | 取り消す: キューにあれば、キューから外す。配送中であれば、プラグインに、取り消しを送る。書いた分は残す（巻き戻さない） | 一部実装済み（2026-12-11。キューから外すところまで `bridge/src/musewrite.rs` の `cancel`。2026-12-12: セッションが `museWriteCancel` を送る仕組み（`cancel_muse_delivery`）と、プラグイン側の受け取り（書き込みを止め、書いた分は残し、ack は送らない）まで実装し、単体テストまで。取り消しを起こす側（Bridge App・MCP の取り消し操作）の配線はこれから） | — |
 | W8 | 保持期間が切れた: `failed`（理由 `expired`）にする。キューから外す | 実装済み（2026-12-11。`bridge/src/musewrite.rs` の `MuseWriteService`、単体テストまで。実機未確認） | — |
-| W9 | 書き込みが終わった: `written` にする。結果を保存する。Muse は、`get_write_status` で、あとから状態を聞ける | 実装済み（2026-12-11。`bridge/src/musewrite.rs` の `plugin_ack`、単体テストまで。プラグインからの実通知は未確認） | — |
-| W10 | 書き込みが失敗した（試行回数が残っている）: キューに戻る。失敗の理由を記録する | 実装済み（2026-12-11。`bridge/src/musewrite.rs` の `plugin_ack`、単体テストまで。プラグインからの実通知は未確認） | — |
-| W11 | 書き込みが失敗した（試行回数が尽きた）: `failed`（理由つき）にする | 実装済み（2026-12-11。`bridge/src/musewrite.rs` の `plugin_ack`、単体テストまで。プラグインからの実通知は未確認） | — |
+| W9 | 書き込みが終わった: `written` にする。結果を保存する。Muse は、`get_write_status` で、あとから状態を聞ける | 実装済み（2026-12-11。`bridge/src/musewrite.rs` の `plugin_ack`、単体テストまで。2026-12-12: プラグインが書き終わったら `museWriteAck`（`ok=true`）を送るところまで実装し、統合テストまで。実機未確認） | — |
+| W10 | 書き込みが失敗した（試行回数が残っている）: キューに戻る。失敗の理由を記録する | 実装済み（2026-12-11。`bridge/src/musewrite.rs` の `plugin_ack`、単体テストまで。2026-12-12: プラグインが `museWriteAck`（`ok=false`・理由つき）を送るところまで実装し、統合テストまで。理由は短い符号（`note_closed` / `note_mismatch` / `not_permitted` / `busy` / `timeout` / `write_failed`）で、文章は含まない。実機未確認） | — |
+| W11 | 書き込みが失敗した（試行回数が尽きた）: `failed`（理由つき）にする | 実装済み（2026-12-11。`bridge/src/musewrite.rs` の `plugin_ack`、単体テストまで。2026-12-12: プラグインからの `museWriteAck`（`ok=false`）で進むところまで、統合テストまで。実機未確認） | — |
 | W12 | 終わった書き込みを忘れる | 実装済み（2026-12-11。`bridge/src/musewrite.rs` の `MuseWriteService`、単体テストまで。実機未確認） | — |
 
 ### 注
@@ -230,12 +230,16 @@
 
 | フレーム | 送り手→受け手 | 内容 |
 |---|---|---|
+| `museReady` | プラグイン→ブリッジ | 開いている許可ノートで配送を受ける準備ができた合図（ノート ID）。ブリッジは、そのノートのキューの先頭の書き込みがあれば `museWrite` を送る。なければ何も送らない |
 | `museWrite` | ブリッジ→プラグイン | 書き込みの ID・ノート ID・文章。プラグインは、書き込みの列に並べる（ADR 0014 P5） |
+| `museWriteLayout` | プラグイン→ブリッジ | 書き込みの ID・追記の配置（`LayoutParams`）。ブリッジは `valid_layout` で検査し、文章を描いて `line`・`done` を流す |
 | `museWriteAck` | プラグイン→ブリッジ | 書き込みが終わった、または失敗した。理由つき |
 | `museWriteCancel` | ブリッジ→プラグイン | 書き込みの取り消し。書いた分は残す |
 
-- フレームの検証は、`docs/spec/interfaces.md` の台帳 I39 に足した（2026-12-11。ブリッジ側の検証は実装済み、プラグイン側の `frames.ts` での検査はこれから）。検証に通らないフレームは、接続を止めて失敗にする（I5 と同じ）。2026-12-12: プラグイン側の `frames.ts` での検査も実装済み（`museWrite` は ID・ノート ID・文章 1〜2000 字、`museWriteCancel` は ID。単体テストまで）。実配送（文章を手書きで書くこと）は未実装で、プラグインはまだ `museWriteAck` を送らない。
-- プラグインが、書き込みをするときは、ラッソからの回答と、同じ書き込みの列を使う。ラッソからの回答と、Muse からの追記が、同時に来た場合、列に並べた順に書く。追記が、回答の字に重ならないように、既存の字を避ける設定は、そのまま効く。
+- フレームの検証は、`docs/spec/interfaces.md` の台帳 I39（`museWrite` / `museWriteCancel` / `museWriteAck`）と I43（`museReady` / `museWriteLayout` / 配送の `line`・`done`）にある。検証に通らないフレームは、接続を止めて失敗にする（I5 と同じ）。
+- 配送は、設定画面の接続の上で動く。プラグインには常駐の接続がないため、`museReady` は設定画面（`plugin/src/ui/SettingsScreen.tsx`）が接続したときに送り、配送もその接続の上で行う。設定画面を閉じると接続が閉じ、配送中の書き込みは止まり（書いた分は残し）、ブリッジは W6 でキューに戻す。設定画面を開き直すと、許可されたノートが開いていれば、また `museReady` が送られる。常駐・バックグラウンドで勝手に配送する仕組みは、この版の範囲外である。
+- 配送の配置は、ラッソの回答の仕組みを流用する。字の大きさ・配置は `answerLayout` と同じ数式・同じ値（6% の余白、`charSize` は `width / 30` を 24〜96 に収める、`maxPages` は `1 + MAX_EXTRA_PAGES`（2）、続きのページは上の余白から）。既存の字を避ける設定は `freeLimit` と同じ組み合わせ（`readPage`＋`boxesOf`）。書き込みは `writeStrokesAt` で 15 ストロークずつ。`avoidOverwriting` がオフのときは、ページを読まず、新しいページを挿入して上の余白から書く（既存の字に重ねないための安全側の決め手。追記には、ラッソのような「下に書く」起点がないため）。
+- プラグインが、書き込みをするときは、ラッソからの回答と、同じ書き込みの列を使うのが理想だが、この版ではまだ 1 つの列になっていない。AskFlow の書き込みの列は AskFlow インスタンスの私有で、MuseDelivery から直接共有できないため、最善の努力として、配送の前に回答が終わっているかを確認し、回答中なら最大 30 秒まで待ってから始め、待っても終わらなければ ack `ok=false`・理由 `busy` とする。真の共有キュー（AskFlow と MuseDelivery で 1 つの列）への統合は、残課題である。追記が、回答の字に重ならないように、既存の字を避ける設定は、そのまま効く。
 
 ## 記録（ログ）
 
@@ -257,3 +261,4 @@
 - 2026-12-09: 初版。ADR 0025 の「状態遷移表を先に書く（ADR 0014）」のとおり、書き込み 1 件・許可・リレーの MCP の呼び出しの、3 つの表を書いた。実装・実機確認はこれから。
 - 2026-12-11: W1–W12・P1・P3・P4 の現状を、骨格スライスで実装済みだった内容に合わせて更新。❓4 を決定し、キューと許可の一覧のディスクへの保存・読み戻し（`muse-writes.json`）を実装。`museWrite` / `museWriteAck` / `museWriteCancel` を台帳 I39 に、保存ファイルの検証を I40 に追加。
 - 2026-12-12: プラグイン側の許可同期を実装。❓7 を決定（許可はプラグインの設定画面のトグルで与える）。`musePermissions` / `museWriteAck` の受け口と welcome の `musePermitted` を実装し、台帳に I41・I42 を追加。`frames.ts` での `museWrite` / `museWriteCancel` の検査も実装。実配送と全文読み取りは未実装のまま。
+- 2026-12-12: プラグイン側の実配送を実装。W5・W6・W9・W10・W11 の現状を実装済みに更新（セッションの `museReady` / `museWriteLayout` の受け取り、`line`・`done` の送信、セッション終了時の W6、フォントがないときの ack 相当の失敗）。`museReady` / `museWriteLayout` の往復と、配送が設定画面の接続の上で動くこと、常駐リスナーは範囲外であることを明記し、台帳に I43 を追加。全文読み取り（`read_note` の full_text）は未実装のまま。真の共有キュー（AskFlow と MuseDelivery で 1 つの列）への統合は残課題。

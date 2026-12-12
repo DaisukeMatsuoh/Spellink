@@ -84,10 +84,24 @@ export type ClientMessage =
   /**
    * The answer to a `museWrite` delivery: whether the write finished, and
    * why not when it did not (`reason` is a short error string, never note
-   * text). Nothing sends this yet: the real delivery is not implemented in
-   * this slice.
+   * text). Sent by `museDelivery.ts` once a delivery ends.
    */
-  | {type: 'museWriteAck'; id: string; ok: boolean; reason: string};
+  | {type: 'museWriteAck'; id: string; ok: boolean; reason: string}
+  /**
+   * The settings screen's connection is ready to receive a delivery for
+   * the note that is open now (W5): the bridge answers with a `museWrite`
+   * frame for the head of that note's queue, or with nothing when nothing
+   * is queued or the note is not permitted any more. Sent again after a
+   * delivery is acked, to pull the next write for the note.
+   */
+  | {type: 'museReady'; note: string}
+  /**
+   * The placement for a `museWrite` delivery (W5): where the appended text
+   * goes, worked out by `museDelivery.ts` from the open note. The bridge
+   * checks the layout, composes the text with it, and streams `line` /
+   * `done` frames back, as for a lasso answer.
+   */
+  | {type: 'museWriteLayout'; id: string; layout: LayoutParams};
 
 export type BridgeMessage =
   | {
@@ -136,9 +150,8 @@ export type BridgeMessage =
   /**
    * A Muse-initiated write into a permitted note (ADR 0025, muse-write.md):
    * `id` is the write id, `note` the note id, `text` the text to append
-   * (at most 2000 characters). The real delivery — writing the text as
-   * handwriting — is not implemented in this slice: `frames.ts` validates
-   * the frame, and a later slice writes it and answers `museWriteAck`.
+   * (at most 2000 characters). `museDelivery.ts` writes it as handwriting,
+   * in the same way a lasso answer is written, and answers `museWriteAck`.
    */
   | {
       type: 'museWrite';

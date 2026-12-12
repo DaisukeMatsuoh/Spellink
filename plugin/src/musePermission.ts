@@ -89,9 +89,11 @@ export function permittedNotesMessage(
 
 /** The ack for a `museWrite` delivery, or null when the id is not one the
  * bridge would accept or the reason is too long (the bridge's
- * `WriteFailure` cap is 256 characters). Nothing sends this yet: the real
- * delivery is not implemented in this slice, so a delivery that arrives is
- * validated by `frames.ts` and left for a later slice to write and ack. */
+ * `WriteFailure` cap is 256 characters). Sent by `museDelivery.ts` once a
+ * delivery ends: `ok` when the text is written, `ok: false` with a short
+ * reason code otherwise. No ack is sent for a delivery the bridge
+ * cancelled (`museWriteCancel`) or ended with an `error` frame — the
+ * bridge has already moved the write then. */
 export function museWriteAckMessage(
   id: string,
   ok: boolean,

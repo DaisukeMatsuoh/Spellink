@@ -1,15 +1,17 @@
 import {olderSide, PLUGIN_VERSION} from '../version';
-import React, {useCallback, useEffect, useState} from 'react';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {ScrollView, Text, View} from 'react-native';
 import {
   connectFirst,
   noBridgeMessage,
   type BridgeConnection,
 } from '../bridgeClient';
+import {getAskState} from '../askController';
 import {loadBridges} from '../bridgeConfig';
 import {t} from '../i18n';
 import type {Settings} from '../protocol';
 import {forgetThisNote} from '../forget';
+import {MuseDelivery} from '../museDelivery';
 import {
   grantNote,
   parsePermittedNotes,
@@ -46,9 +48,24 @@ export function SettingsScreen() {
   /** The note that is open now (its file path is the note id the bridge
    * uses); null when the settings were opened from the plugin list. */
   const [currentNote, setCurrentNote] = useState<string | null>(null);
+  /** What the delivery callbacks read: the state above, as it is now (the
+   * connection's handlers are set once, when it is made). */
+  const permittedRef = useRef<string[]>([]);
+  const currentNoteRef = useRef<string | null>(null);
+  const settingsRef = useRef<Settings | null>(null);
+  useEffect(() => {
+    permittedRef.current = permitted;
+  }, [permitted]);
+  useEffect(() => {
+    currentNoteRef.current = currentNote;
+  }, [currentNote]);
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
 
   useEffect(() => {
     let c: BridgeConnection | null = null;
+    let delivery: MuseDelivery | null = null;
     (async () => {
       await ensurePermissions();
       try {
@@ -57,28 +74,68 @@ export function SettingsScreen() {
         setStatus(noBridgeMessage(e));
         return;
       }
+      // A Muse-initiated write is delivered on this connection
+      // (muse-write.md W5): there is no resident connection in the plugin,
+      // so a delivery only runs while the settings are open. The settings
+      // frames above keep working as before.
+      delivery = new MuseDelivery({
+        send: m => c?.send(m),
+        settings: () => settingsRef.current ?? {
+          showProgress: false,
+          lineTilt: true,
+          thinkingAnimation: false,
+          avoidOverwriting: false,
+          busyNotice: true,
+        },
+        permittedNotes: () => permittedRef.current,
+        askFinished: () => getAskState().finished,
+      });
       c.onMessage = m => {
         if (m.type === 'settings') {
           setSettings(m.settings);
           setStatus(t('saved'));
         } else if (m.type === 'historyCleared') {
           setStatus(t('forgotten', {n: m.notes}));
+        } else if (m.type === 'museWrite') {
+          delivery?.handleWrite(m);
+        } else if (m.type === 'museWriteCancel') {
+          delivery?.handleCancel(m.id);
+        } else if (m.type === 'line') {
+          delivery?.handleLine(m);
+        } else if (m.type === 'done') {
+          delivery?.handleDone(m);
+        } else if (m.type === 'error') {
+          delivery?.handleError(m);
         }
       };
+      c.onClose = () => delivery?.stop();
       setConn(c);
       setDestination(c.provider);
       setBridgeVersion(c.bridgeVersion);
       setSettings(c.settings);
-      setPermitted(parsePermittedNotes(c.musePermitted) ?? []);
+      // Seeded here (not read back from the ref, which the effect below
+      // updates only after a render): the note check below runs before that.
+      const seeded = parsePermittedNotes(c.musePermitted) ?? [];
+      setPermitted(seeded);
       setStatus(t('connectedTo', {name: c.name}));
       // The toggle below is for the note that is open now; like
       // `forgetThisNote`, there is no note when the settings were opened
       // from the plugin list rather than from inside a note.
       noteContext()
-        .then(ctx => setCurrentNote(ctx.filePath))
+        .then(ctx => {
+          setCurrentNote(ctx.filePath);
+          // The note is open and permitted: tell the bridge this
+          // connection can take a delivery for it (W5).
+          if (seeded.includes(ctx.filePath)) {
+            c?.send({type: 'museReady', note: ctx.filePath});
+          }
+        })
         .catch(() => setCurrentNote(null));
     })();
-    return () => c?.close();
+    return () => {
+      delivery?.stop();
+      c?.close();
+    };
   }, []);
 
   const change = useCallback(
@@ -115,6 +172,12 @@ export function SettingsScreen() {
       }
       setPermitted(next);
       conn.send(msg);
+      if (granted) {
+        // The note just became permitted: tell the bridge this connection
+        // can take a delivery for it (W5), so a queued write need not wait
+        // for the next connection.
+        conn.send({type: 'museReady', note: currentNote});
+      }
     },
     [conn, currentNote, permitted],
   );

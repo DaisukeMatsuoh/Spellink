@@ -152,9 +152,8 @@ export function parseFrame(raw: unknown, maxPage: number): Parsed {
     case 'museWrite': {
       // I39: a Muse-initiated write (ADR 0025). The write id and the note id
       // follow the bridge's `valid_id` (1–128 characters, no control
-      // characters, no whitespace); the text is 1–2000 characters. The
-      // frame is only validated here: the real delivery — writing the text
-      // as handwriting — is not implemented in this slice.
+      // characters, no whitespace); the text is 1–2000 characters.
+      // `museDelivery.ts` writes the text as handwriting and acks it.
       if (!validNoteId(raw.id) || !validNoteId(raw.note)) {
         return bad('museWrite without a write id or a note id');
       }

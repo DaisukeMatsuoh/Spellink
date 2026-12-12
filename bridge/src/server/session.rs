@@ -8,7 +8,7 @@ use crate::devices::registry::{Conn, DENY_UNKNOWN_DEVICE};
 use crate::history::Turn;
 use crate::layout::{Composer, Layout, capacity};
 use crate::musewrite::{MAX_PERSISTED_NOTES, valid_id};
-use crate::protocol::{self, ClientMessage, ErrorFrame, HistoryCleared, PairDenied, PairGrant, ProbeAck, SettingsReply, Status, Welcome};
+use crate::protocol::{self, ClientMessage, Done, ErrorFrame, HistoryCleared, LineFrame, MuseWrite, MuseWriteCancel, PairDenied, PairGrant, ProbeAck, SettingsReply, Status, Welcome};
 use crate::provider::{self, AskError, Request, Sink};
 use crate::securechan::{self, Channel};
 use futures_util::StreamExt;
@@ -72,6 +72,24 @@ pub struct Session {
     /// so a session that only knows the note open now cannot revoke a
     /// permission another session granted, or one restored from disk.
     muse_granted: Mutex<std::collections::HashSet<String>>,
+    /// The Muse-initiated write this session is delivering (W5), if any.
+    /// One delivery runs per session at a time (see `MuseDelivery`).
+    muse_delivery: Mutex<Option<MuseDelivery>>,
+}
+
+/// A Muse-initiated write this session is delivering (W5): the write id,
+/// the note, the text to append, and the next frame sequence number. Only
+/// one delivery runs per session at a time: a `museReady` that arrives
+/// while one is in flight finds the head write already Delivering, so
+/// `plugin_ready` returns nothing for it, and the plugin sends `museReady`
+/// again once the delivery is acked.
+struct MuseDelivery {
+    write_id: String,
+    text: String,
+    seq: i64,
+    /// The plugin has sent this delivery's layout and the bridge has
+    /// composed it: a second layout for the same write is a broken peer.
+    layout_done: bool,
 }
 
 /// Checks an untrusted layout from the plugin.
@@ -135,6 +153,7 @@ impl Session {
             write_err: AtomicBool::new(false),
             ask: Mutex::new(AskState::default()),
             muse_granted: Mutex::new(std::collections::HashSet::new()),
+            muse_delivery: Mutex::new(None),
         });
         s.run(rx).await;
     }
@@ -155,6 +174,7 @@ impl Session {
             write_err: AtomicBool::new(false),
             ask: Mutex::new(AskState::default()),
             muse_granted: Mutex::new(std::collections::HashSet::new()),
+            muse_delivery: Mutex::new(None),
         });
         (s, rx)
     }
@@ -337,8 +357,33 @@ impl Session {
         if device {
             self.deps.sessions.remove(&self.device_id, &self);
         }
+        self.finish_muse_delivery();
         self.detach_all();
         self.close_with_code(1000, "");
+    }
+
+    /// W6: the session ended while a delivery was in flight. The write goes
+    /// back to the queue; written strokes are not rolled back. Runs once, at
+    /// the end of `run`, whatever ended the session (a close, a bad frame,
+    /// or a pairing channel that never delivered).
+    fn finish_muse_delivery(&self) {
+        let Some(d) = self.muse_delivery.lock().unwrap().take() else { return };
+        if let Some(svc) = &self.deps.muse_write {
+            svc.lock().unwrap().plugin_leaves(&d.write_id);
+            self.log(&format!("muse delivery {} back to queue (session ended)", d.write_id));
+        }
+    }
+
+    /// W7: tells the plugin to stop a delivery in flight. Written strokes
+    /// are kept, and the plugin sends no ack: the caller has already moved
+    /// the write to Cancelled. No caller yet — the trigger (the Bridge App
+    /// or an MCP cancel) is still to be wired up.
+    pub fn cancel_muse_delivery(&self, write_id: &str) {
+        let mut d = self.muse_delivery.lock().unwrap();
+        if d.as_ref().is_some_and(|x| x.write_id == write_id) {
+            *d = None;
+            self.send(&MuseWriteCancel { kind: "museWriteCancel", id: write_id.to_string() });
+        }
     }
 
     async fn serve_messages(self: &Arc<Self>, rx: &mut Incoming) {
@@ -424,9 +469,10 @@ impl Session {
                     // The plugin's answer to a `museWrite` delivery (I39):
                     // whether the write finished, and why not when it did
                     // not. An ack for an unknown write id is ignored (a late
-                    // result, I1) — `plugin_ack` returns `None` for it. The
-                    // delivery itself is not implemented in the plugin yet,
-                    // so live acks are still to come from a later slice.
+                    // result, I1) — `plugin_ack` returns `None` for it. An
+                    // ack that answers this session's delivery clears it,
+                    // so the plugin's next `museReady` can start the next
+                    // write for the note.
                     let Some(svc) = &self.deps.muse_write else {
                         self.fail("bad_request", "muse writes are not available");
                         return;
@@ -440,6 +486,110 @@ impl Session {
                         return;
                     }
                     svc.lock().unwrap().plugin_ack(&m.id, ok, &m.reason);
+                    let mut delivery = self.muse_delivery.lock().unwrap();
+                    if delivery.as_ref().is_some_and(|d| d.write_id == m.id) {
+                        *delivery = None;
+                    }
+                }
+                "museReady" => {
+                    // W5: the plugin is ready to receive a delivery for the
+                    // note that is open now. The bridge starts the head of
+                    // that note's queue, or sends nothing when nothing is
+                    // queued or the note is not permitted any more
+                    // (`plugin_ready` returns `None` for both). A delivery
+                    // already in flight on this session is left alone: the
+                    // plugin sends `museReady` again once it acks.
+                    let Some(svc) = &self.deps.muse_write else {
+                        self.fail("bad_request", "muse writes are not available");
+                        return;
+                    };
+                    if !valid_id(&m.note) {
+                        self.fail("bad_request", "museReady needs a note id");
+                        return;
+                    }
+                    if self.muse_delivery.lock().unwrap().is_some() {
+                        return;
+                    }
+                    if let Some(frame) = svc.lock().unwrap().plugin_ready(&m.note) {
+                        *self.muse_delivery.lock().unwrap() = Some(MuseDelivery {
+                            write_id: frame.write_id.clone(),
+                            text: frame.text.clone(),
+                            seq: 0,
+                            layout_done: false,
+                        });
+                        self.send(&MuseWrite { kind: "museWrite", id: frame.write_id, note: frame.note_id, text: frame.text });
+                    }
+                }
+                "museWriteLayout" => {
+                    // W5, continued: the plugin's placement for the
+                    // delivery. An invalid layout is refused like the
+                    // other bad frames here (bad_request, connection
+                    // dropped). The text is composed with the same path
+                    // as a lasso answer (`composed_layout`, `Composer`
+                    // seeded from the write id), and `line` / `done`
+                    // frames stream back in the same shape, with `seq`
+                    // counting from 0.
+                    let Some(svc) = &self.deps.muse_write else {
+                        self.fail("bad_request", "muse writes are not available");
+                        return;
+                    };
+                    let Some(layout) = m.layout.clone().filter(valid_layout) else {
+                        self.fail("bad_request", "museWriteLayout needs a valid layout");
+                        return;
+                    };
+                    let mut delivery = self.muse_delivery.lock().unwrap();
+                    let Some(d) = delivery.as_mut() else {
+                        self.fail("bad_request", "museWriteLayout without a delivery");
+                        return;
+                    };
+                    if d.write_id != m.id {
+                        self.fail("bad_request", "museWriteLayout for another write");
+                        return;
+                    }
+                    if d.layout_done {
+                        self.fail("bad_request", "museWriteLayout sent twice for one write");
+                        return;
+                    }
+                    d.layout_done = true;
+                    let (write_id, text) = (d.write_id.clone(), d.text.clone());
+                    drop(delivery);
+                    let Some(font) = self.deps.font.clone() else {
+                        // No handwriting data: this is not a
+                        // `provider_failed` answer (there is no AI here).
+                        // It is handled like an ack failure instead
+                        // (W10/W11: back to Queued while attempts remain,
+                        // else Failed), and the plugin is told the attempt
+                        // is over with an `error` frame, so it does not
+                        // wait for `line` frames that will never come —
+                        // and sends no ack, because the bridge has already
+                        // moved the write.
+                        svc.lock().unwrap().plugin_ack(&write_id, false, "no_handwriting_data");
+                        *self.muse_delivery.lock().unwrap() = None;
+                        self.send(&ErrorFrame::new(&write_id, "no_handwriting_data", "no handwriting data"));
+                        return;
+                    };
+                    let started = Instant::now();
+                    let layout = self.composed_layout(layout);
+                    let mut composer = Composer::new(font, layout, seed_from(&write_id));
+                    let mut lines = composer.push(&text);
+                    lines.extend(composer.finish());
+                    let mut missing: Vec<String> = composer.missing.iter().map(|c| c.to_string()).collect();
+                    missing.sort();
+                    let (truncated, pages) = (composer.truncated, composer.pages);
+                    let mut delivery = self.muse_delivery.lock().unwrap();
+                    let Some(d) = delivery.as_mut() else {
+                        return; // the delivery ended while composing: nothing to send to
+                    };
+                    for line in lines {
+                        let seq = d.seq;
+                        d.seq += 1;
+                        self.send(&LineFrame { kind: "line", id: write_id.clone(), seq, line });
+                    }
+                    let seq = d.seq;
+                    d.seq += 1;
+                    let elapsed = started.elapsed().as_millis() as i64;
+                    self.send(&Done { kind: "done", id: write_id.clone(), seq, text, missing, truncated, pages, elapsed_ms: elapsed });
+                    self.log(&format!("muse write {write_id} composed in {elapsed} ms, {pages} page(s){}", if truncated { " (truncated)" } else { "" }));
                 }
                 "report" => (self.deps.report)(&self.peer, m.data.as_ref()),
                 "probe" => {

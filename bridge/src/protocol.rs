@@ -35,6 +35,14 @@ fn is_zero(n: &i64) -> bool {
 ///   - "museWriteAck": id, ok, reason — the plugin's answer to a `museWrite`
 ///     delivery: whether the write finished, and why not when it did not.
 ///     An ack for an unknown write id is ignored (a late result, I1).
+///   - "museReady": note — the plugin is ready to receive a delivery for
+///     the note that is open now (W5): the bridge answers with a `museWrite`
+///     frame for the head of that note's queue, or with nothing when
+///     nothing is queued or the note is not permitted any more.
+///   - "museWriteLayout": id, layout — the plugin's placement for a
+///     `museWrite` delivery (W5): where the appended text goes. The bridge
+///     checks the layout (`valid_layout`), composes the text with it, and
+///     streams `line` / `done` frames back, as for a lasso answer.
 ///   - "probe": id, data — a speed measurement: the bridge stores nothing and answers `probeAck`
 ///     with the size of `data` as it arrived, so the plugin can time a payload of a known size
 ///   - "pairRequest": id (the device's id), gen, code (eight digits shown on the device) — only
@@ -199,6 +207,31 @@ pub struct LineFrame {
     pub line: InkLine,
 }
 
+/// A Muse-initiated write, handed to the plugin (W5): the write id, the
+/// note id, and the text to append (at most 2000 characters). The plugin
+/// answers with a `museWriteLayout`, then writes the `line` frames the
+/// bridge composes from it, and acks with `museWriteAck`.
+#[derive(Debug, Serialize)]
+pub struct MuseWrite {
+    #[serde(rename = "type")]
+    pub kind: &'static str, // "museWrite"
+    pub id: String,
+    pub note: String,
+    pub text: String,
+}
+
+/// Cancels a `museWrite` delivery in flight (W7); written strokes are kept.
+/// The plugin stops writing and sends no ack: the bridge has already moved
+/// the write to Cancelled. No caller sends this yet — the trigger (the
+/// Bridge App or an MCP cancel) is still to be wired up — but the frame and
+/// the plugin's handling of it are in place.
+#[derive(Debug, Serialize)]
+pub struct MuseWriteCancel {
+    #[serde(rename = "type")]
+    pub kind: &'static str, // "museWriteCancel"
+    pub id: String,
+}
+
 /// The answer to a "probe": its id and the size, in bytes, of the data it carried.
 #[derive(Debug, Serialize)]
 pub struct ProbeAck {
@@ -332,6 +365,26 @@ mod tests {
         e.id = "q".into();
         e.seq = Some(0);
         assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"type":"error","id":"q","seq":0,"code":"bad_request","message":"m"}"#, "seq 0 is still a seq");
+    }
+
+    #[test]
+    fn a_muse_ready_reads_the_note_and_a_layout_reads_id_and_layout() {
+        let m = ClientMessage::parse(br#"{"type":"museReady","note":"diary"}"#).unwrap();
+        assert_eq!((m.kind.as_str(), m.note.as_str()), ("museReady", "diary"));
+        let m = ClientMessage::parse(br#"{"type":"museWriteLayout","id":"w1","layout":{"x":1,"y":2,"width":3,"pageHeight":4,"bottomMargin":5,"charSize":6,"maxPages":2}}"#).unwrap();
+        assert_eq!((m.kind.as_str(), m.id.as_str()), ("museWriteLayout", "w1"));
+        let l = m.layout.unwrap();
+        assert_eq!((l.page_height, l.max_pages), (4.0, 2));
+        // A layout that is not an object is not a message at all.
+        assert!(ClientMessage::parse(br#"{"type":"museWriteLayout","id":"w1","layout":5}"#).is_err());
+    }
+
+    #[test]
+    fn muse_write_frames_have_the_shape_the_plugin_validates() {
+        let w = MuseWrite { kind: "museWrite", id: "w1".into(), note: "diary".into(), text: "hello".into() };
+        assert_eq!(serde_json::to_string(&w).unwrap(), r#"{"type":"museWrite","id":"w1","note":"diary","text":"hello"}"#);
+        let c = MuseWriteCancel { kind: "museWriteCancel", id: "w1".into() };
+        assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"type":"museWriteCancel","id":"w1"}"#);
     }
 
     #[test]

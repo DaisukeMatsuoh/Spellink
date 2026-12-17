@@ -90,6 +90,11 @@ pub struct ClientMessage {
     /// never note text; at most 256 characters, the `WriteFailure` cap).
     #[serde(default, skip_serializing_if = "is_empty")]
     pub reason: String,
+    /// `museWriteAck` / `museWriteProgress`: characters of this attempt's
+    /// text already written on the device (W6), so a re-delivery sends
+    /// only the remainder. `None` when the frame does not say.
+    #[serde(default, rename = "writtenChars", skip_serializing_if = "Option::is_none")]
+    pub written_chars: Option<usize>,
 }
 
 impl ClientMessage {

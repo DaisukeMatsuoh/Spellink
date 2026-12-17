@@ -86,6 +86,9 @@ pub struct Session {
 struct MuseDelivery {
     write_id: String,
     text: String,
+    /// Characters already written before this attempt (W6): the plugin
+    /// reports this attempt's progress, the service stores the total.
+    delivered_base: usize,
     seq: i64,
     /// The plugin has sent this delivery's layout and the bridge has
     /// composed it: a second layout for the same write is a broken peer.
@@ -343,6 +346,11 @@ impl Session {
             }
         } else {
             self.log(&format!("connected: {} ({:.80})", self.peer, client));
+            // Seed this session's granted set from the welcome list, so
+            // toggling a note OFF in a later session actually revokes it
+            // (the diff is computed against this set).
+            let muse_permitted = self.deps.muse_write.as_ref().map_or_else(Vec::new, |s| s.lock().unwrap().list_permitted_notes());
+            *self.muse_granted.lock().unwrap() = muse_permitted.iter().cloned().collect();
             self.send(&Welcome {
                 kind: "welcome",
                 bridge: self.deps.name.clone(),
@@ -350,7 +358,7 @@ impl Session {
                 version: self.deps.version.clone(),
                 protocol: protocol::VERSION,
                 settings: (self.deps.settings)(),
-                muse_permitted: self.deps.muse_write.as_ref().map_or_else(Vec::new, |s| s.lock().unwrap().list_permitted_notes()),
+                muse_permitted,
             });
             self.serve_messages(&mut rx).await;
         }
@@ -485,10 +493,29 @@ impl Session {
                         self.fail("bad_request", "museWriteAck needs a write id and a short reason");
                         return;
                     }
-                    svc.lock().unwrap().plugin_ack(&m.id, ok, &m.reason);
+                    let base = self.muse_delivery.lock().unwrap().as_ref().filter(|d| d.write_id == m.id).map(|d| d.delivered_base).unwrap_or(0);
+                    let progress = m.written_chars.map(|n| base + n.min(2000));
+                    svc.lock().unwrap().plugin_ack_progress(&m.id, ok, &m.reason, progress);
                     let mut delivery = self.muse_delivery.lock().unwrap();
                     if delivery.as_ref().is_some_and(|d| d.write_id == m.id) {
                         *delivery = None;
+                    }
+                }
+                "museWriteProgress" => {
+                    // W6: the plugin reports how much of this attempt's
+                    // text is on the device, as it writes, so a disconnect
+                    // mid-delivery re-sends only the remainder.
+                    let Some(svc) = &self.deps.muse_write else {
+                        self.fail("bad_request", "muse writes are not available");
+                        return;
+                    };
+                    if !valid_id(&m.id) || m.written_chars.is_none() {
+                        self.fail("bad_request", "museWriteProgress needs a write id and writtenChars");
+                        return;
+                    }
+                    let base = self.muse_delivery.lock().unwrap().as_ref().filter(|d| d.write_id == m.id).map(|d| d.delivered_base);
+                    if let Some(base) = base {
+                        svc.lock().unwrap().plugin_progress(&m.id, base + m.written_chars.unwrap().min(2000));
                     }
                 }
                 "museReady" => {
@@ -514,6 +541,7 @@ impl Session {
                         *self.muse_delivery.lock().unwrap() = Some(MuseDelivery {
                             write_id: frame.write_id.clone(),
                             text: frame.text.clone(),
+                            delivered_base: frame.delivered_chars,
                             seq: 0,
                             layout_done: false,
                         });

@@ -74,10 +74,11 @@ async fn welcome_without_a_muse_service_names_no_notes() {
 }
 
 #[tokio::test]
-async fn plugin_permission_sync_grants_and_revokes_only_what_this_session_granted() {
+async fn plugin_permission_sync_grants_and_revokes_against_the_welcome_list() {
     let svc = service();
-    // A note another session (or a restore from disk) permitted: this
-    // session never lists it, so sync must not revoke it.
+    // A note permitted before this session: the welcome names it, the
+    // session's granted set is seeded from that list, and a later list
+    // without it revokes it (toggling OFF after a reconnect works).
     svc.lock().unwrap().grant_note("kept");
     let s2 = svc.clone();
     let url = start_with(ai(|_, _, _, _| async { Ok(String::new()) }), move |d| {
@@ -86,12 +87,11 @@ async fn plugin_permission_sync_grants_and_revokes_only_what_this_session_grante
     .await;
     let mut c = Client::dial(&url).await;
     c.send(json!({"type": "musePermissions", "notes": ["diary", "other"]})).await;
-    eventually(&svc, "diary and other permitted", |s| s.list_permitted_notes() == vec!["diary".to_string(), "kept".to_string(), "other".to_string()]).await;
-    assert!(svc.lock().unwrap().list_permitted_notes().contains(&"kept".to_string()), "a note another session granted stays permitted");
+    eventually(&svc, "diary and other permitted, kept revoked by omission", |s| s.list_permitted_notes() == vec!["diary".to_string(), "other".to_string()]).await;
     c.send(json!({"type": "musePermissions", "notes": ["other"]})).await;
-    eventually(&svc, "diary revoked", |s| s.list_permitted_notes() == vec!["kept".to_string(), "other".to_string()]).await;
+    eventually(&svc, "diary revoked", |s| s.list_permitted_notes() == vec!["other".to_string()]).await;
     c.send(json!({"type": "musePermissions", "notes": []})).await;
-    eventually(&svc, "other revoked", |s| s.list_permitted_notes() == vec!["kept".to_string()]).await;
+    eventually(&svc, "other revoked", |s| s.list_permitted_notes().is_empty()).await;
 }
 
 #[tokio::test]
@@ -380,4 +380,49 @@ async fn a_session_ending_mid_delivery_queues_the_write_again() {
         s.get_write_status("w1").map_or(false, |st| st.state_str() == "queued")
     })
     .await;
+}
+
+#[tokio::test]
+async fn toggling_off_in_a_later_session_revokes_the_permission() {
+    // Session A permits the note; session B (a reconnect) sees it in the
+    // welcome and toggles it OFF: the bridge must actually revoke it.
+    let svc = service();
+    svc.lock().unwrap().grant_note("diary");
+    let s2 = svc.clone();
+    let url = start_with(ai(|_, _, _, _| async { Ok(String::new()) }), move |d| {
+        d.muse_write = Some(s2);
+    })
+    .await;
+    let mut c = Client::dial(&url).await;
+    c.send(json!({"type": "musePermissions", "notes": []})).await;
+    eventually(&svc, "diary revoked by the later session", |s| s.list_permitted_notes().is_empty()).await;
+}
+
+#[tokio::test]
+async fn progress_then_disconnect_resends_only_the_remainder() {
+    let svc = service();
+    svc.lock().unwrap().grant_note("diary");
+    svc.lock().unwrap().append_note("w1", "diary", "abcdef");
+    let s2 = svc.clone();
+    let url = start_with(ai(|_, _, _, _| async { Ok(String::new()) }), move |d| {
+        d.muse_write = Some(s2);
+    })
+    .await;
+    {
+        let (mut c, w) = start_delivery(&url, "diary").await;
+        assert_eq!(w["text"], "abcdef", "{w}");
+        // The plugin wrote "abc", reported progress, then went away.
+        c.send(json!({"type": "museWriteProgress", "id": "w1", "writtenChars": 3})).await;
+        eventually(&svc, "progress recorded", |s| {
+            s.get_write_status("w1").map_or(false, |st| st.state_str() == "delivering")
+        })
+        .await;
+        drop(c);
+    }
+    eventually(&svc, "w1 back in the queue after disconnect", |s| {
+        s.get_write_status("w1").map_or(false, |st| st.state_str() == "queued")
+    })
+    .await;
+    let (_c, w) = start_delivery(&url, "diary").await;
+    assert_eq!(w["text"], "def", "only the remainder is sent again: {w}");
 }

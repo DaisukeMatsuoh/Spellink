@@ -3,6 +3,7 @@ import {answerLayout} from '../src/askFlow';
 import {MAX_EXTRA_PAGES} from '../src/frames';
 import {
   appendLayout,
+  findNearbyGap,
   MuseDelivery,
   museWriteLayoutMessage,
   type MuseDeliveryDeps,
@@ -137,6 +138,37 @@ describe('museWriteLayoutMessage', () => {
   });
 });
 
+describe('findNearbyGap', () => {
+  const ctx = {filePath: NOTE, page: 0, size: SIZE};
+  const box = (top: number, bottom: number) => ({
+    left: 100,
+    top,
+    right: 600,
+    bottom,
+  });
+
+  it('finds a gap between writings, nearest the bottom first', () => {
+    // Writing at 200-300 and 900-1000: the gap between them (300-900)
+    // and the space below (1000-1788) both fit one character; the
+    // lower one, nearer the most recent writing, wins.
+    const gap = findNearbyGap([box(200, 300), box(900, 1000)], ctx, 1);
+    expect(gap).not.toBeNull();
+    expect(gap!.y).toBe(1000 + Math.round(47 * 0.6));
+  });
+
+  it('uses a middle gap when the space below the last writing is too small', () => {
+    const gap = findNearbyGap([box(200, 300), box(1700, 1760)], ctx, 1);
+    expect(gap).not.toBeNull();
+    expect(gap!.y).toBe(300 + Math.round(47 * 0.6));
+    expect(gap!.startLimit).toBeLessThan(1700);
+  });
+
+  it('never uses the space above the first writing', () => {
+    // Only writing is at the very bottom: no usable gap.
+    expect(findNearbyGap([box(1700, 1760)], ctx, 1)).toBeNull();
+  });
+});
+
 describe('MuseDelivery', () => {
   let sent: ClientMessage[];
   let permitted: string[];
@@ -207,18 +239,30 @@ describe('MuseDelivery', () => {
     return waitForAck(id);
   };
 
-  it('inserts a fresh page when avoidOverwriting is off, writes the line there, and acks ok', async () => {
+  it('writes on the open page when it is empty, reports progress, and acks ok', async () => {
     delivery.handleWrite(write('w1'));
     const layout = await waitForLayout('w1');
-    expect(fakeNote.inserted).toEqual([1]); // a fresh page, not the open one
-    expect(layout.layout.y).toBe(84); // continueTop: the top margin
-    expect(layout.layout.startLimit).toBeUndefined();
+    expect(fakeNote.inserted).toEqual([]); // the open page itself
+    expect(layout.layout.y).toBe(84); // the top margin
     delivery.handleLine(line('w1', 0));
     delivery.handleDone(done('w1', 1));
     const ack = await waitForAck('w1');
-    expect(ack).toEqual({type: 'museWriteAck', id: 'w1', ok: true, reason: ''});
-    expect(fakeNote.strokes(1).length).toBe(1); // written on the new page
-    expect(fakeNote.strokes(0).length).toBe(0);
+    expect(ack).toEqual({
+      type: 'museWriteAck',
+      id: 'w1',
+      ok: true,
+      reason: '',
+      writtenChars: 1,
+    });
+    expect(
+      sent.some(
+        m =>
+          m.type === 'museWriteProgress' &&
+          m.id === 'w1' &&
+          m.writtenChars === 1,
+      ),
+    ).toBe(true);
+    expect(fakeNote.strokes(0).length).toBe(1);
     // After the ack it pulls the next write for the note.
     await waitFor(
       m => m.type === 'museReady' && m.note === NOTE,
@@ -232,8 +276,8 @@ describe('MuseDelivery', () => {
     delivery.handleLine(line('w1', 0, 1));
     delivery.handleDone(done('w1', 1));
     await waitForAck('w1');
-    expect(fakeNote.inserted).toEqual([1, 2]);
-    expect(fakeNote.strokes(2).length).toBe(1);
+    expect(fakeNote.inserted).toEqual([1]);
+    expect(fakeNote.strokes(1).length).toBe(1);
   });
 
   it('writes lines in 15-stroke steps', async () => {
@@ -251,7 +295,7 @@ describe('MuseDelivery', () => {
     });
     delivery.handleDone(done('w1', 1));
     await waitForAck('w1');
-    expect(fakeNote.strokes(1).length).toBe(40);
+    expect(fakeNote.strokes(0).length).toBe(40);
   });
 
   it('stays on the page when avoidOverwriting is on and there is room, with the freeLimit as startLimit', async () => {
@@ -351,6 +395,7 @@ describe('MuseDelivery', () => {
       id: 'w1',
       ok: false,
       reason: 'busy',
+      writtenChars: 0,
     });
     expect(sent.some(m => m.type === 'museWriteLayout')).toBe(false);
   });
@@ -373,7 +418,7 @@ describe('MuseDelivery', () => {
     delivery.handleLine(line('w1', 0)); // same seq: a replay
     delivery.handleDone(done('w1', 1));
     await waitForAck('w1');
-    expect(fakeNote.strokes(1).length).toBe(1);
+    expect(fakeNote.strokes(0).length).toBe(1);
   });
 
   it('ignores line frames for another write', async () => {
@@ -393,7 +438,7 @@ describe('MuseDelivery', () => {
     delivery.handleCancel('w1');
     delivery.handleDone(done('w1', 1)); // arrives too late: ignored
     await sleep(50);
-    expect(fakeNote.strokes(1).length).toBe(1); // the written line stays
+    expect(fakeNote.strokes(0).length).toBe(1); // the written line stays
     expect(sent.some(m => m.type === 'museWriteAck')).toBe(false);
   });
 
@@ -445,7 +490,7 @@ describe('MuseDelivery', () => {
     await sleep(50);
     delivery.stop();
     await sleep(50);
-    expect(fakeNote.strokes(1).length).toBe(1);
+    expect(fakeNote.strokes(0).length).toBe(1);
     expect(sent.some(m => m.type === 'museWriteAck')).toBe(false);
   });
 });

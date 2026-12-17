@@ -78,12 +78,17 @@ pub async fn connect_room_with_mcp(
 ) {
     let base = relay_base.trim_end_matches('/').to_string();
     let mut backoff = Duration::from_secs(1);
+    // The last hash this bridge registered with this relay, kept across
+    // reconnects: if the token was rotated or revoked while offline, the
+    // next connection revokes the old hash before registering the new
+    // one, so the old token cannot survive at the relay.
+    let mut last_registered: Option<String> = None;
     while !cancel.is_cancelled() {
         let started = Instant::now();
         // A fresh subscription per attempt, so a reconnect re-reads the
         // current hash (an issued token is not lost to a dropped connection).
         let hash_rx = mcp_token_hash.as_ref().map(|tx| tx.subscribe());
-        let err = connect_once(&cancel, &base, &room, &serve, &log, mcp.as_ref(), hash_rx).await;
+        let err = connect_once(&cancel, &base, &room, &serve, &log, mcp.as_ref(), hash_rx, &mut last_registered).await;
         if cancel.is_cancelled() {
             return;
         }
@@ -107,6 +112,7 @@ async fn connect_once(
     log: &LogFn,
     mcp: Option<&McpService>,
     mut hash_rx: Option<watch::Receiver<Option<String>>>,
+    last_registered: &mut Option<String>,
 ) -> String {
     let url = format!("{base}{BRIDGE_PATH}?room={room}");
     let mut ws = tokio::select! {
@@ -121,11 +127,12 @@ async fn connect_once(
     // the relay can bind MCP calls to this room (ADR 0025 §3). The token
     // itself never travels here — only its hash.
     let mut registered: Option<String> = hash_rx.as_ref().and_then(|rx| rx.borrow().clone());
-    if let Some(hash) = &registered {
-        if ws.send(Message::Text(mcp_token_frame(hash).into())).await.is_err() {
+    for frame in registration_frames(last_registered.as_deref(), registered.as_deref()) {
+        if ws.send(Message::Text(frame.into())).await.is_err() {
             return "the relay closed the connection".into();
         }
     }
+    *last_registered = registered.clone();
     // the relay answers pings, so a connection that has said nothing for two intervals is dead
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
@@ -168,6 +175,7 @@ async fn connect_once(
                     }
                 }
                 registered = next;
+                *last_registered = registered.clone();
             }
             _ = ping.tick() => {
                 if last_heard.elapsed() > PING_INTERVAL * 2 + Duration::from_secs(10) {
@@ -229,6 +237,23 @@ async fn connect_once(
             }
         }
     }
+}
+
+/// The frames a fresh control connection sends about the MCP token hash:
+/// revoke the previously registered hash first when it differs from the
+/// current one (rotation/revocation while offline), then register the
+/// current hash. Hashes only, never the token.
+fn registration_frames(last: Option<&str>, current: Option<&str>) -> Vec<String> {
+    let mut frames = Vec::new();
+    if let Some(old) = last {
+        if Some(old) != current {
+            frames.push(mcp_token_revoke_frame(old));
+        }
+    }
+    if let Some(new) = current {
+        frames.push(mcp_token_frame(new));
+    }
+    frames
 }
 
 fn urlencode(s: &str) -> String {
@@ -396,5 +421,25 @@ mod tests {
         let u = client_url("wss://relay.example/", "secret");
         assert_eq!(u, format!("wss://relay.example/v1/relay/client?room={}", room_id("secret")));
         assert!(!u.contains("secret"));
+    }
+
+    #[test]
+    fn reconnecting_after_an_offline_rotation_revokes_the_old_hash_first() {
+        // Rotated while offline: revoke old, then register new.
+        let frames = registration_frames(Some("oldhash"), Some("newhash"));
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].contains("mcp_token_revoke") && frames[0].contains("oldhash"), "{}", frames[0]);
+        assert!(frames[1].contains("\"mcp_token\"") && frames[1].contains("newhash"), "{}", frames[1]);
+        // Revoked while offline: revoke only.
+        let frames = registration_frames(Some("oldhash"), None);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].contains("mcp_token_revoke"));
+        // Unchanged: register only, no revoke of the current hash.
+        let frames = registration_frames(Some("samehash"), Some("samehash"));
+        assert_eq!(frames.len(), 1);
+        assert!(!frames[0].contains("revoke"));
+        // First connection with a token: register only.
+        assert_eq!(registration_frames(None, Some("newhash")).len(), 1);
+        assert!(registration_frames(None, None).is_empty());
     }
 }

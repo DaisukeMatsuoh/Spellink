@@ -43,10 +43,26 @@ impl MuseWriteStore {
     /// there is no snapshot file yet (the first run). A damaged file is an
     /// error: the caller starts empty and logs the reason.
     pub fn load(&self, history: Arc<dyn NoteHistory>) -> Result<Option<(MuseWriteService, RestoreReport)>, String> {
-        let Some(snapshot) = load_snapshot(&self.file)? else { return Ok(None) };
-        let (mut service, report) = MuseWriteService::restore(snapshot, history)?;
-        service.set_store(self.file.clone());
-        Ok(Some((service, report)))
+        let loaded = load_snapshot(&self.file).and_then(|snapshot| match snapshot {
+            None => Ok(None),
+            Some(snapshot) => MuseWriteService::restore(snapshot, history).map(Some),
+        });
+        match loaded {
+            Ok(None) => Ok(None),
+            Ok(Some((mut service, report))) => {
+                service.set_store(self.file.clone());
+                Ok(Some((service, report)))
+            }
+            Err(e) => {
+                // A damaged or foreign-version snapshot is set aside as
+                // `muse-writes.json.bad` before the bridge starts empty
+                // (the I36 flow for stats.json), so the first later save
+                // cannot silently overwrite the only copy of it.
+                let bad = self.file.with_extension("json.bad");
+                let _ = std::fs::rename(&self.file, &bad);
+                Err(format!("{e}; the damaged snapshot was set aside as {}", bad.display()))
+            }
+        }
     }
 
     /// Saves the service's current snapshot (atomic, then read back and
@@ -212,6 +228,9 @@ mod tests {
         std::fs::write(store.file(), "{not json, with secret text inside").unwrap();
         let err = store.load(Arc::new(NoHistory)).unwrap_err();
         assert!(err.contains("muse-writes.json"), "{err}");
+        // The damaged file was set aside, not left to be overwritten.
+        assert!(!store.file().exists());
+        assert!(store.file().with_extension("json.bad").exists());
         assert!(!err.contains("secret"), "the error must not echo the file's bytes: {err}");
         // An empty file is the same kind of failure, not a silent empty start.
         std::fs::write(store.file(), "").unwrap();
@@ -231,6 +250,7 @@ mod tests {
             text: "x".into(),
             state: "flying".into(),
             attempts: 0,
+            delivered_chars: 0,
             reason: None,
             reason_detail: None,
             queued_at: snap.writes[0].queued_at,
@@ -242,6 +262,7 @@ mod tests {
             text: "x".into(),
             state: "failed".into(),
             attempts: 0,
+            delivered_chars: 0,
             reason: Some("mystery".into()),
             reason_detail: None,
             queued_at: snap.writes[0].queued_at,
@@ -253,6 +274,7 @@ mod tests {
             text: "x".into(),
             state: "queued".into(),
             attempts: 0,
+            delivered_chars: 0,
             reason: None,
             reason_detail: None,
             queued_at: snap.writes[0].queued_at,

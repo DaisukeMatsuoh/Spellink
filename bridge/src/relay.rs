@@ -382,11 +382,24 @@ impl Relay {
         }
     }
 
+    /// Drops every MCP token hash bound to a room. Called when the room's
+    /// bridge control connection ends or is replaced, so a token rotated
+    /// or revoked while the bridge was offline cannot survive at the
+    /// relay: the next connection registers only the current hash.
+    pub fn drop_mcp_tokens_for_room(&self, room: &str) {
+        self.0.mcp_tokens.lock().unwrap().retain(|_, r| r != room);
+    }
+
     /// The gateway's bridge: forwards one tool call over the room's control
     /// connection and waits for the bridge's answer (R2/R4–R7). The relay
     /// holds no queue: an offline bridge, or one that does not answer within
     /// `BRIDGE_WAIT` (10 s), fails the call.
     pub async fn call_bridge_mcp(&self, room: &str, tool: &str, arguments: serde_json::Value) -> Result<serde_json::Value, BridgeError> {
+        // One deadline for the whole call (R5): sending, the written
+        // confirmation, and waiting for the reply share BRIDGE_WAIT
+        // between them, instead of each getting its own 10 s. A stage
+        // that runs out of time is a timeout, not "offline".
+        let deadline = tokio::time::Instant::now() + BRIDGE_WAIT;
         let call_id = new_call_id();
         let frame = build_mcp_frame(&call_id, tool, &arguments);
         let ctrl = {
@@ -397,24 +410,39 @@ impl Relay {
         let (written_tx, written_rx) = oneshot::channel();
         let (reply_tx, reply_rx) = oneshot::channel();
         self.0.mcp_pending.lock().unwrap().insert(call_id.clone(), reply_tx);
-        let sent = tokio::time::timeout(BRIDGE_WAIT, ctrl.send(Ctrl::McpCall { frame, call_id: call_id.clone(), written: written_tx })).await.is_ok_and(|r| r.is_ok());
-        if !sent {
-            self.0.mcp_pending.lock().unwrap().remove(&call_id);
-            return Err(BridgeError::Offline);
+        let cleanup = |relay: &Relay| {
+            relay.0.mcp_pending.lock().unwrap().remove(&call_id);
+        };
+        match tokio::time::timeout_at(deadline, ctrl.send(Ctrl::McpCall { frame, call_id: call_id.clone(), written: written_tx })).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                cleanup(self);
+                return Err(BridgeError::Offline);
+            }
+            Err(_) => {
+                cleanup(self);
+                return Err(BridgeError::Timeout);
+            }
         }
-        let written = tokio::time::timeout(BRIDGE_WAIT, written_rx).await.is_ok_and(|r| r.unwrap_or(false));
-        if !written {
-            self.0.mcp_pending.lock().unwrap().remove(&call_id);
-            return Err(BridgeError::Offline);
+        match tokio::time::timeout_at(deadline, written_rx).await {
+            Ok(Ok(true)) => {}
+            Ok(_) => {
+                cleanup(self);
+                return Err(BridgeError::Offline);
+            }
+            Err(_) => {
+                cleanup(self);
+                return Err(BridgeError::Timeout);
+            }
         }
-        match tokio::time::timeout(BRIDGE_WAIT, reply_rx).await {
+        match tokio::time::timeout_at(deadline, reply_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => {
-                self.0.mcp_pending.lock().unwrap().remove(&call_id);
+                cleanup(self);
                 Err(BridgeError::Offline)
             }
             Err(_) => {
-                self.0.mcp_pending.lock().unwrap().remove(&call_id);
+                cleanup(self);
                 Err(BridgeError::Timeout)
             }
         }
@@ -513,6 +541,10 @@ impl Relay {
                 let rm = rooms.entry(id.clone()).or_insert_with(|| Room { bucket: Arc::new(ShareBucket::new(cfg.room_bytes_per_sec, cfg.room_burst, Instant::now())), ctrl: None, pending: HashMap::new(), sessions: 0 });
                 if let Some(old) = rm.ctrl.replace(CtrlHandle { epoch, tx }) {
                     let _ = old.tx.try_send(Ctrl::Replaced);
+                    // The replaced connection's token hashes go with it;
+                    // the new connection registers only its current hash,
+                    // after this point, so nothing current is dropped.
+                    self.drop_mcp_tokens_for_room(&id);
                 }
                 false
             }
@@ -586,14 +618,23 @@ impl Relay {
                 },
             }
         }
-        let mut rooms = self.0.rooms.lock().unwrap();
-        if let Some(rm) = rooms.get_mut(&id) {
-            if rm.ctrl.as_ref().is_some_and(|c| c.epoch == epoch) {
-                rm.ctrl = None;
-                Self::drop_if_idle(&mut rooms, &id);
+        let mut was_current = false;
+        {
+            let mut rooms = self.0.rooms.lock().unwrap();
+            if let Some(rm) = rooms.get_mut(&id) {
+                if rm.ctrl.as_ref().is_some_and(|c| c.epoch == epoch) {
+                    rm.ctrl = None;
+                    was_current = true;
+                    Self::drop_if_idle(&mut rooms, &id);
+                }
             }
         }
-        drop(rooms);
+        if was_current {
+            // The bridge is gone: its token hashes must not outlive it,
+            // or a rotation/revocation made while offline would leave
+            // the old token working at the relay.
+            self.drop_mcp_tokens_for_room(&id);
+        }
         self.log(&format!("bridge down: room {}…", &id[..8]));
     }
 
@@ -933,5 +974,21 @@ mod tests {
         assert_eq!(relay.mcp_room_for_hash(&hash), None);
         relay.revoke_mcp_token_hash(&hash, &room_id("bridge-token")); // revoking twice is harmless
         assert_eq!(relay.mcp_room_for_hash(&hash), None);
+    }
+
+    #[test]
+    fn dropping_a_rooms_tokens_leaves_other_rooms_alone() {
+        // The disconnect/replacement cleanup: a hash registered for the
+        // room that went away must not survive it (an offline rotation
+        // would otherwise leave the old token working), while another
+        // room's hash is untouched.
+        let relay = test_relay();
+        relay.register_mcp_token_hash(&mcp_token_hash("old"), &room_id("a"));
+        relay.register_mcp_token_hash(&mcp_token_hash("new"), &room_id("a"));
+        relay.register_mcp_token_hash(&mcp_token_hash("other"), &room_id("b"));
+        relay.drop_mcp_tokens_for_room(&room_id("a"));
+        assert_eq!(relay.mcp_room_for_hash(&mcp_token_hash("old")), None);
+        assert_eq!(relay.mcp_room_for_hash(&mcp_token_hash("new")), None);
+        assert_eq!(relay.mcp_room_for_hash(&mcp_token_hash("other")), Some(room_id("b")));
     }
 }

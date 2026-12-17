@@ -160,7 +160,7 @@ pub fn mcp_admin(service: McpService, store: TokenStore, initial_token: Option<S
     };
 
     let revoke = {
-        let (current, store, hash_tx) = (current.clone(), store.clone(), hash_tx.clone());
+        let (service, current, store, hash_tx) = (service.clone(), current.clone(), store.clone(), hash_tx.clone());
         Arc::new(move || {
             let mut held = current.lock().unwrap();
             if held.is_none() {
@@ -172,6 +172,10 @@ pub fn mcp_admin(service: McpService, store: TokenStore, initial_token: Option<S
             // The connector sends the revoke frame for the old hash, so the
             // relay stops accepting it without waiting for a reconnect.
             let _ = hash_tx.send(None);
+            // Revoking is like rotating (decided 2026-12-17): every note's
+            // permission goes back to Off, so issuing a new token later
+            // does not revive the permissions from before the revocation.
+            service.lock().unwrap().token_rotated_all();
             Ok(())
         })
     };
@@ -288,7 +292,14 @@ mod tests {
         assert_eq!(svc.lock().unwrap().permissions().state("diary"), PermissionState::Off);
         assert!(!format!("{:?}", (admin.get)()).contains(&rotated));
 
-        // Revoke: no token, no hash, and revoking again is an error.
+        // Revoke: no token, no hash, permission back to off like a
+        // rotation, and revoking again is an error.
+        svc.lock().unwrap().permissions().grant("diary");
+        (admin.revoke)().unwrap();
+        assert_eq!(svc.lock().unwrap().permissions().state("diary"), PermissionState::Off, "revoking resets permission");
+        // Issuing again does not revive the permission from before.
+        let _ = (admin.issue)().unwrap();
+        assert_eq!(svc.lock().unwrap().permissions().state("diary"), PermissionState::Off);
         (admin.revoke)().unwrap();
         rx.changed().await.unwrap();
         assert_eq!(*rx.borrow(), None);

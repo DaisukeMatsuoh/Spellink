@@ -86,7 +86,20 @@ export type ClientMessage =
    * why not when it did not (`reason` is a short error string, never note
    * text). Sent by `museDelivery.ts` once a delivery ends.
    */
-  | {type: 'museWriteAck'; id: string; ok: boolean; reason: string}
+  | {
+      type: 'museWriteAck';
+      id: string;
+      ok: boolean;
+      reason: string;
+      /** Characters of this attempt's text already written (W6). */
+      writtenChars?: number;
+    }
+  /**
+   * Progress of a `museWrite` delivery (W6): characters of this attempt's
+   * text already written, reported as lines finish, so a disconnect
+   * mid-delivery re-sends only the remainder.
+   */
+  | {type: 'museWriteProgress'; id: string; writtenChars: number}
   /**
    * The settings screen's connection is ready to receive a delivery for
    * the note that is open now (W5): the bridge answers with a `museWrite`

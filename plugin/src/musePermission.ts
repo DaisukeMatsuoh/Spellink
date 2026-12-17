@@ -98,9 +98,39 @@ export function museWriteAckMessage(
   id: string,
   ok: boolean,
   reason = '',
+  writtenChars?: number,
 ): Extract<ClientMessage, {type: 'museWriteAck'}> | null {
   if (!validNoteId(id) || [...reason].length > 256) {
     return null;
   }
-  return {type: 'museWriteAck', id, ok, reason};
+  const msg: Extract<ClientMessage, {type: 'museWriteAck'}> = {
+    type: 'museWriteAck',
+    id,
+    ok,
+    reason,
+  };
+  if (
+    writtenChars !== undefined &&
+    Number.isInteger(writtenChars) &&
+    writtenChars >= 0
+  ) {
+    msg.writtenChars = writtenChars;
+  }
+  return msg;
+}
+
+/** A progress report for a delivery in flight (W6), or null when the id
+ * or count is not one the bridge would accept. */
+export function museWriteProgressMessage(
+  id: string,
+  writtenChars: number,
+): Extract<ClientMessage, {type: 'museWriteProgress'}> | null {
+  if (
+    !validNoteId(id) ||
+    !Number.isInteger(writtenChars) ||
+    writtenChars < 0
+  ) {
+    return null;
+  }
+  return {type: 'museWriteProgress', id, writtenChars};
 }

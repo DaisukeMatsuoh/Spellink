@@ -337,6 +337,26 @@ pub async fn serve() -> Result<(), String> {
     });
 
     let cancel = CancellationToken::new();
+    // Periodic Muse-write upkeep (W8/W12 while running, not only on
+    // restart), and draining save-failure log lines so a failed snapshot
+    // save is never silent. The interval is provisional (muse-write.md).
+    {
+        let (svc, log, stop) = (muse_write.clone(), log.clone(), cancel.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(crate::musewrite::MAINTENANCE_INTERVAL_SECS));
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = tick.tick() => {
+                        if let Some(line) = svc.lock().unwrap().maintenance() {
+                            log(&line);
+                        }
+                    }
+                }
+            }
+        });
+    }
     let sessions = Arc::new(Sessions::default());
     let deps_cell: Arc<OnceLock<Arc<Deps>>> = Arc::new(OnceLock::new());
     let (registry, rooms) = start_devices(&cancel, &store, &cfg, &log, &sessions, &deps_cell)?;

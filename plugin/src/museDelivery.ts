@@ -23,7 +23,11 @@
 import {getAskState} from './askController';
 import {MAX_EXTRA_PAGES} from './frames';
 import {freeLimit, type Box} from './freeSpace';
-import {museWriteAckMessage, validNoteId} from './musePermission';
+import {
+  museWriteAckMessage,
+  museWriteProgressMessage,
+  validNoteId,
+} from './musePermission';
 import type {
   BridgeMessage,
   ClientMessage,
@@ -124,6 +128,87 @@ export function appendLayout(
   };
 }
 
+
+/**
+ * Provisional placement (decided 2026-12-17, to be revisited after trying
+ * it on a device): look for a nearby gap in the existing writing instead
+ * of always appending below everything or always starting a fresh page.
+ * A comment or reply reads better near the writing it answers, so gaps
+ * are considered from the bottom of the page upward (the most recent
+ * writing is usually lowest), and the first gap that can hold the whole
+ * text wins; failing that, the lowest gap that holds at least one line
+ * wins and the rest continues on inserted pages. Returns the start `y`
+ * and the `startLimit` (the next writing's top, less the usual gap), or
+ * null when no gap on this page can hold even one line.
+ *
+ * The numbers are `answerLayout`'s: 6% margin, `charSize` clamped from
+ * `width / 30` to 24–96, line height 1.45 × charSize (the bridge
+ * Composer's LINE_HEIGHT).
+ */
+export function findNearbyGap(
+  boxes: Box[],
+  ctx: NoteContext,
+  textChars: number,
+): {y: number; startLimit: number} | null {
+  const margin = Math.round(ctx.size.width * 0.06);
+  const charSize = Math.max(24, Math.min(96, Math.round(ctx.size.width / 30)));
+  const pageBottom = ctx.size.height - margin;
+  const band = {left: margin, right: ctx.size.width - margin};
+  const charsPerLine = Math.max(1, Math.floor((ctx.size.width - margin * 2) / charSize));
+  const lines = Math.max(1, Math.ceil(textChars / charsPerLine));
+  const needed = lines * charSize * 1.45;
+  // Merge the writing in the append's band into vertical intervals.
+  const intervals = boxes
+    .filter(b => b.right > band.left && b.left < band.right)
+    .map(b => ({top: Math.max(b.top, margin), bottom: Math.min(b.bottom, pageBottom)}))
+    .filter(b => b.bottom > b.top)
+    .sort((a, b) => a.top - b.top);
+  const merged: {top: number; bottom: number}[] = [];
+  for (const iv of intervals) {
+    const last = merged[merged.length - 1];
+    if (last && iv.top <= last.bottom) {
+      last.bottom = Math.max(last.bottom, iv.bottom);
+    } else {
+      merged.push({...iv});
+    }
+  }
+  // Gaps between writings and below the last one. The space above the
+  // first writing is not used: a reply belongs after the writing it
+  // answers, not before it.
+  const gaps: {top: number; bottom: number}[] = [];
+  let cursor: number | null = null;
+  for (const iv of merged) {
+    if (cursor !== null && iv.top > cursor) {
+      gaps.push({top: cursor, bottom: iv.top});
+    }
+    cursor = cursor === null ? iv.bottom : Math.max(cursor, iv.bottom);
+  }
+  cursor = cursor ?? margin;
+  if (cursor < pageBottom) {
+    gaps.push({top: cursor, bottom: pageBottom});
+  }
+  const candidates = gaps
+    .map(g => {
+      // Below existing writing, start a little under it (appendLayout's
+      // 0.6 × charSize); at the top margin, start at the margin.
+      const y = g.top <= margin ? margin : Math.round(g.top + charSize * 0.6);
+      const startLimit =
+        g.bottom >= pageBottom
+          ? pageBottom
+          : Math.round(g.bottom - charSize * 0.4);
+      return {y, startLimit, room: startLimit - y};
+    })
+    .filter(c => c.room >= charSize);
+  if (candidates.length === 0) {
+    return null;
+  }
+  // Nearest the bottom first (near the most recent writing).
+  candidates.sort((a, b) => b.y - a.y);
+  const whole = candidates.find(c => c.room >= needed);
+  const chosen = whole ?? candidates[0];
+  return {y: chosen.y, startLimit: chosen.startLimit};
+}
+
 /** The `museWriteLayout` message for a delivery, or null when the id is not
  * one the bridge would accept or the layout is not sane numbers (the bridge
  * re-checks it with `valid_layout` anyway). */
@@ -171,6 +256,8 @@ interface ActiveDelivery {
   nextSeq: number;
   /** Pages inserted for line frames so far (1 = the starting page). */
   pagesReady: number;
+  /** Characters of this attempt's text written so far (W6 progress). */
+  writtenChars: number;
   finish: (outcome: DeliveryOutcome) => void;
 }
 
@@ -265,6 +352,15 @@ export class MuseDelivery {
             a.pen,
           );
         }
+        if (!a.stopped && !a.finished) {
+          // This line is on the device: report progress at once, so a
+          // disconnect after this point re-sends only the remainder.
+          a.writtenChars += [...(m.text ?? '')].length;
+          const progress = museWriteProgressMessage(a.id, a.writtenChars);
+          if (progress) {
+            this.deps.send(progress);
+          }
+        }
       })
       .catch(e => {
         // The first failure decides the ack; later lines are still
@@ -313,8 +409,13 @@ export class MuseDelivery {
     }
   }
 
-  private ack(id: string, ok: boolean, reason: MuseFailureReason | '' = ''): void {
-    const msg = museWriteAckMessage(id, ok, reason);
+  private ack(
+    id: string,
+    ok: boolean,
+    reason: MuseFailureReason | '' = '',
+    writtenChars?: number,
+  ): void {
+    const msg = museWriteAckMessage(id, ok, reason, writtenChars);
     if (msg) {
       this.deps.send(msg);
     }
@@ -344,7 +445,7 @@ export class MuseDelivery {
       await sleep(busyPollMs);
     }
     if (!askFinished()) {
-      this.ack(m.id, false, 'busy');
+      this.ack(m.id, false, 'busy', 0);
       return;
     }
     if (this.stopped || this.cancelled.has(m.id)) {
@@ -373,7 +474,7 @@ export class MuseDelivery {
     }
     let placed: {page: number; layout: LayoutParams};
     try {
-      placed = await this.place(ctx);
+      placed = await this.place(ctx, [...m.text].length);
     } catch (e) {
       this.ack(m.id, false, reasonOf(e));
       return;
@@ -397,6 +498,7 @@ export class MuseDelivery {
       finished: false,
       nextSeq: 0,
       pagesReady: 1,
+      writtenChars: 0,
       finish: outcome => {
         if (active.finished) {
           return;
@@ -416,9 +518,14 @@ export class MuseDelivery {
     const outcome = await wait;
     this.active = null;
     if (outcome === 'done') {
-      this.ack(m.id, true);
+      this.ack(m.id, true, '', active.writtenChars);
     } else if (outcome === 'failed') {
-      this.ack(m.id, false, active.failedReason ?? 'write_failed');
+      this.ack(
+        m.id,
+        false,
+        active.failedReason ?? 'write_failed',
+        active.writtenChars,
+      );
     }
     // `cancelled` and `error` send no ack: the bridge already moved the
     // write. After an ack, pull the next write for this note, if the note
@@ -441,11 +548,9 @@ export class MuseDelivery {
    */
   private async place(
     ctx: NoteContext,
+    textChars: number,
   ): Promise<{page: number; layout: LayoutParams}> {
     const settings = this.deps.settings();
-    if (!settings.avoidOverwriting) {
-      return this.freshPage(ctx);
-    }
     const margin = Math.round(ctx.size.width * 0.06);
     const charSize = Math.max(
       24,
@@ -464,39 +569,61 @@ export class MuseDelivery {
       // rather than writing over unknown content.
       return this.freshPage(ctx);
     }
-    const band = {left: margin, right: ctx.size.width - margin};
-    let lastBottom: number | null = null;
-    for (const b of boxes) {
-      if (b.right > band.left && b.left < band.right) {
-        lastBottom = lastBottom === null ? b.bottom : Math.max(lastBottom, b.bottom);
-      }
-    }
-    if (lastBottom !== null && lastBottom + charSize > pageBottom) {
-      return this.freshPage(ctx);
-    }
-    if (lastBottom === null) {
+    if (boxes.length === 0) {
       return {page: ctx.page, layout: appendLayout(ctx, null, settings)};
     }
-    const y = Math.round(lastBottom + charSize * 0.6);
-    // The selection passed to `freeLimit` is the region above the start:
-    // a box fully inside it already has `bottom <= startY`, so the
-    // selection ignores nothing `freeLimit` would not ignore anyway —
-    // there is no lasso selection to ignore here.
-    const startLimit = freeLimit(
-      boxes,
-      {left: 0, top: 0, right: ctx.size.width, bottom: y},
-      band,
-      y,
-      pageBottom,
-      charSize * 0.4,
-    );
-    if (startLimit - y < charSize) {
-      return this.freshPage(ctx);
+    // Provisional (2026-12-17): whether or not `avoidOverwriting` is on,
+    // first look for a nearby gap that does not overlap existing
+    // writing. `avoidOverwriting` on means never overlap (the gap search
+    // already guarantees that, with `freeLimit` as the ceiling check);
+    // off additionally allows the current page's end below the lowest
+    // writing when no gap fits, before giving up to a fresh page.
+    const gap = findNearbyGap(boxes, ctx, textChars);
+    if (gap) {
+      const band = {left: margin, right: ctx.size.width - margin};
+      const limit = freeLimit(
+        boxes,
+        {left: 0, top: 0, right: ctx.size.width, bottom: gap.y},
+        band,
+        gap.y,
+        pageBottom,
+        charSize * 0.4,
+      );
+      const startLimit = Math.min(gap.startLimit, Math.round(limit));
+      if (startLimit - gap.y >= charSize) {
+        return {
+          page: ctx.page,
+          layout: {
+            ...appendLayout(ctx, gap.y - charSize * 0.6, settings),
+            y: gap.y,
+            startLimit,
+          },
+        };
+      }
     }
-    return {
-      page: ctx.page,
-      layout: {...appendLayout(ctx, lastBottom, settings), startLimit: Math.round(startLimit)},
-    };
+    if (!settings.avoidOverwriting) {
+      // No gap fits: the end of the current page, below the lowest
+      // writing, is still nearer the topic than a fresh page — when at
+      // least one line fits there.
+      const band = {left: margin, right: ctx.size.width - margin};
+      let lastBottom: number | null = null;
+      for (const b of boxes) {
+        if (b.right > band.left && b.left < band.right) {
+          lastBottom =
+            lastBottom === null ? b.bottom : Math.max(lastBottom, b.bottom);
+        }
+      }
+      if (lastBottom !== null) {
+        const y = Math.round(lastBottom + charSize * 0.6);
+        if (pageBottom - y >= charSize) {
+          return {
+            page: ctx.page,
+            layout: {...appendLayout(ctx, lastBottom, settings), y},
+          };
+        }
+      }
+    }
+    return this.freshPage(ctx);
   }
 
   private async freshPage(

@@ -55,6 +55,10 @@ pub const TERMINAL_RETENTION_HOURS: u64 = 24;
 pub const TERMINAL_MAX: usize = 16;
 /// Proposed: the plugin SDK call times out after 60 s (muse-write.md, SDK row).
 pub const SDK_TIMEOUT_SECS: u64 = 60;
+/// Provisional: how often the running bridge sweeps expired queue and
+/// terminal writes (W8/W12) and drains save-failure log lines. Decided
+/// as a provisional value in muse-write.md; revisit after device use.
+pub const MAINTENANCE_INTERVAL_SECS: u64 = 60;
 /// The on-disk snapshot format version (`muse-writes.json`). A file with
 /// another version is refused, not guessed at.
 pub const SNAPSHOT_VERSION: u32 = 1;
@@ -137,6 +141,13 @@ pub enum WriteEvent {
     WriteFails,
     Cancel,
     Expire,
+    /// The note was deleted on the device (P3): queued and delivering
+    /// writes for it fail as `note_not_found` (W13).
+    NoteDeleted,
+    /// A lasso answer was still being written, so this attempt never
+    /// started writing (provisional, muse-write.md): back to Queued
+    /// without consuming an attempt.
+    WriteBusy,
     Swept,
     BridgeStops,
 }
@@ -154,6 +165,7 @@ pub fn table1(state: WriteState, event: WriteEvent, attempts: u32) -> (WriteStat
         (NoWrite, WriteEvent::Written) | (NoWrite, WriteEvent::WriteFails) => (NoWrite, "—"),
         (NoWrite, WriteEvent::Cancel) => (NoWrite, "×"),
         (NoWrite, WriteEvent::Expire) | (NoWrite, WriteEvent::Swept) => (NoWrite, "—"),
+        (NoWrite, WriteEvent::NoteDeleted) | (NoWrite, WriteEvent::WriteBusy) => (NoWrite, "—"),
         (NoWrite, WriteEvent::BridgeStops) => (NoWrite, "×"),
 
         (Checking, WriteEvent::MuseCall) => (Checking, "—"),
@@ -164,6 +176,8 @@ pub fn table1(state: WriteState, event: WriteEvent, attempts: u32) -> (WriteStat
         (Checking, WriteEvent::Written) | (Checking, WriteEvent::WriteFails) => (Checking, "—"),
         (Checking, WriteEvent::Cancel) => (Cancelled, "W7"),
         (Checking, WriteEvent::Expire) | (Checking, WriteEvent::Swept) => (Checking, "—"),
+        (Checking, WriteEvent::NoteDeleted) => (Failed, "W13"),
+        (Checking, WriteEvent::WriteBusy) => (Checking, "—"),
         (Checking, WriteEvent::BridgeStops) => (Checking, "×"),
 
         (Queued, WriteEvent::MuseCall) => (Queued, "—"),
@@ -175,6 +189,8 @@ pub fn table1(state: WriteState, event: WriteEvent, attempts: u32) -> (WriteStat
         (Queued, WriteEvent::Cancel) => (Cancelled, "W7"),
         (Queued, WriteEvent::Expire) => (Failed, "W8"),
         (Queued, WriteEvent::Swept) => (Queued, "—"),
+        (Queued, WriteEvent::NoteDeleted) => (Failed, "W13"),
+        (Queued, WriteEvent::WriteBusy) => (Queued, "—"),
         (Queued, WriteEvent::BridgeStops) => (Queued, "×"),
 
         (Delivering, WriteEvent::MuseCall) => (Delivering, "—"),
@@ -192,6 +208,8 @@ pub fn table1(state: WriteState, event: WriteEvent, attempts: u32) -> (WriteStat
         }
         (Delivering, WriteEvent::Cancel) => (Cancelled, "W7"),
         (Delivering, WriteEvent::Expire) | (Delivering, WriteEvent::Swept) => (Delivering, "—"),
+        (Delivering, WriteEvent::NoteDeleted) => (Failed, "W13"),
+        (Delivering, WriteEvent::WriteBusy) => (Queued, "W10b"),
         (Delivering, WriteEvent::BridgeStops) => (Delivering, "×"),
 
         (Written, WriteEvent::MuseCall) => (Written, "—"),
@@ -202,6 +220,7 @@ pub fn table1(state: WriteState, event: WriteEvent, attempts: u32) -> (WriteStat
         (Written, WriteEvent::Cancel) => (Written, "×"),
         (Written, WriteEvent::Expire) => (Written, "×"),
         (Written, WriteEvent::Swept) => (NoWrite, "W12"),
+        (Written, WriteEvent::NoteDeleted) | (Written, WriteEvent::WriteBusy) => (Written, "×"),
         (Written, WriteEvent::BridgeStops) => (Written, "×"),
 
         (Failed, WriteEvent::MuseCall) => (Failed, "—"),
@@ -212,6 +231,7 @@ pub fn table1(state: WriteState, event: WriteEvent, attempts: u32) -> (WriteStat
         (Failed, WriteEvent::Cancel) => (Failed, "×"),
         (Failed, WriteEvent::Expire) => (Failed, "×"),
         (Failed, WriteEvent::Swept) => (NoWrite, "W12"),
+        (Failed, WriteEvent::NoteDeleted) | (Failed, WriteEvent::WriteBusy) => (Failed, "×"),
         (Failed, WriteEvent::BridgeStops) => (Failed, "×"),
 
         (Cancelled, WriteEvent::MuseCall) => (Cancelled, "—"),
@@ -222,6 +242,7 @@ pub fn table1(state: WriteState, event: WriteEvent, attempts: u32) -> (WriteStat
         (Cancelled, WriteEvent::Cancel) => (Cancelled, "×"),
         (Cancelled, WriteEvent::Expire) => (Cancelled, "×"),
         (Cancelled, WriteEvent::Swept) => (NoWrite, "W12"),
+        (Cancelled, WriteEvent::NoteDeleted) | (Cancelled, WriteEvent::WriteBusy) => (Cancelled, "×"),
         (Cancelled, WriteEvent::BridgeStops) => (Cancelled, "×"),
     }
 }
@@ -499,6 +520,10 @@ struct WriteRecord {
     text: String,
     state: WriteState,
     attempts: u32,
+    /// Characters of `text` already written on the device, reported by
+    /// the plugin as it writes (W6): a re-delivery sends only the rest,
+    /// so partial writing is never duplicated.
+    delivered_chars: usize,
     reason: Option<WriteFailure>,
     queued_at: SystemTime,
     terminal_since: Option<SystemTime>,
@@ -527,7 +552,11 @@ impl WriteStatus {
 pub struct DeliveryFrame {
     pub write_id: String,
     pub note_id: String,
+    /// Only the not-yet-written remainder of the write's text (W6).
     pub text: String,
+    /// Characters already written before this attempt; progress the
+    /// plugin reports for this attempt is added to this base.
+    pub delivered_chars: usize,
 }
 
 /// The bridge's history for one note: the only thing `read_note` can return
@@ -608,6 +637,10 @@ pub struct WriteEntry {
     pub text: String,
     pub state: String,
     pub attempts: u32,
+    /// Characters already written (W6). Defaulted so snapshots written
+    /// before progress reporting still load.
+    #[serde(default)]
+    pub delivered_chars: usize,
     pub reason: Option<String>,
     pub reason_detail: Option<String>,
     pub queued_at: i64,
@@ -667,6 +700,9 @@ pub struct MuseWriteService {
     /// The last save failure, if any, so a caller can log it instead of
     /// silently losing the queue.
     last_save_error: Option<String>,
+    /// A save-failure / recovery line waiting for the app's log drain
+    /// (the periodic maintenance task), so a failed save is never silent.
+    save_log_pending: Option<String>,
 }
 
 impl std::fmt::Debug for MuseWriteService {
@@ -682,7 +718,7 @@ impl std::fmt::Debug for MuseWriteService {
 
 impl MuseWriteService {
     pub fn new(history: Arc<dyn NoteHistory>) -> Self {
-        MuseWriteService { writes: HashMap::new(), queues: HashMap::new(), terminal_order: VecDeque::new(), permissions: PermissionTable::new(), history, store_path: None, last_save_error: None }
+        MuseWriteService { writes: HashMap::new(), queues: HashMap::new(), terminal_order: VecDeque::new(), permissions: PermissionTable::new(), history, store_path: None, last_save_error: None, save_log_pending: None }
     }
 
     /// Wires the on-disk snapshot up (called once, by `app::serve`, after
@@ -708,9 +744,35 @@ impl MuseWriteService {
     /// disk error cannot turn a queued write into a failed one.
     fn persist(&mut self) {
         match self.save_now() {
-            Ok(()) => self.last_save_error = None,
-            Err(e) => self.last_save_error = Some(e),
+            Ok(()) => {
+                if self.last_save_error.take().is_some() {
+                    self.save_log_pending = Some("muse writes: saving the snapshot recovered after an earlier failure".to_string());
+                }
+            }
+            Err(e) => {
+                if self.last_save_error.as_deref() != Some(e.as_str()) {
+                    self.save_log_pending = Some(format!("muse writes: saving the snapshot failed: {e}"));
+                }
+                self.last_save_error = Some(e);
+            }
         }
+    }
+
+    /// Takes a pending save-failure / recovery log line, if any. The app's
+    /// periodic maintenance task drains this into the bridge log.
+    pub fn take_save_log(&mut self) -> Option<String> {
+        self.save_log_pending.take()
+    }
+
+    /// Periodic upkeep while the bridge runs (W8/W12): expire queued
+    /// writes past the queue retention and sweep terminal writes past
+    /// theirs, instead of only doing so on restart. Returns a log line
+    /// when a save failure or recovery is waiting to be reported.
+    pub fn maintenance(&mut self) -> Option<String> {
+        self.expire_queued_inner(Self::queue_retention());
+        self.sweep_terminal_inner(Self::terminal_retention(), TERMINAL_MAX);
+        self.persist();
+        self.take_save_log()
     }
 
     /// The current state as a snapshot. Terminal writes beyond the 16-item
@@ -736,6 +798,7 @@ impl MuseWriteService {
                     text: r.text.clone(),
                     state: r.state.as_str().to_string(),
                     attempts: r.attempts,
+                    delivered_chars: r.delivered_chars,
                     reason,
                     reason_detail,
                     queued_at: unix_secs(r.queued_at),
@@ -809,7 +872,10 @@ impl MuseWriteService {
                 continue;
             }
             let text_chars = entry.text.chars().count();
-            if text_chars == 0 || text_chars > MAX_TEXT_CHARS || entry.attempts > MAX_ATTEMPTS {
+            // A BadRequest record keeps no text (it was refused before
+            // queueing); every other record must carry its text.
+            let bad_request_record = entry.state == "failed" && entry.reason.as_deref() == Some("bad_request");
+            if (text_chars == 0 && !bad_request_record) || text_chars > MAX_TEXT_CHARS || entry.attempts > MAX_ATTEMPTS || entry.delivered_chars > text_chars {
                 report.skipped += 1;
                 continue;
             }
@@ -849,6 +915,7 @@ impl MuseWriteService {
                         text: entry.text.clone(),
                         state,
                         attempts: entry.attempts,
+                        delivered_chars: entry.delivered_chars,
                         reason: Some(WriteFailure::Expired),
                         queued_at: time_from_unix(entry.queued_at),
                         terminal_since: Some(now),
@@ -869,7 +936,7 @@ impl MuseWriteService {
             }
             service.writes.insert(
                 entry.write_id.clone(),
-                WriteRecord { note_id: entry.note_id.clone(), text: entry.text.clone(), state, attempts: entry.attempts, reason, queued_at: time_from_unix(entry.queued_at), terminal_since },
+                WriteRecord { note_id: entry.note_id.clone(), text: entry.text.clone(), state, attempts: entry.attempts, delivered_chars: entry.delivered_chars, reason, queued_at: time_from_unix(entry.queued_at), terminal_since },
             );
             report.loaded_writes += 1;
         }
@@ -970,6 +1037,18 @@ impl MuseWriteService {
         self.status_of(write_id)
     }
 
+    /// The note a write belongs to, for the dispatcher's permission check
+    /// on `get_write_status` (a write whose note is Off or Suspended is
+    /// not reported to MCP callers).
+    pub fn write_note_id(&self, write_id: &str) -> Option<String> {
+        self.writes.get(write_id).map(|r| r.note_id.clone())
+    }
+
+    /// Whether MCP may write in / read this note now (On, not Suspended).
+    pub fn allows_write(&self, note_id: &str) -> bool {
+        self.permissions.allows_write(note_id)
+    }
+
     /// Applies one table-1 event to a write, running the action the cell names.
     /// Returns the write's state afterwards (or `None` for an unknown id,
     /// except `MuseCall`, which creates the record — use `append_note` for that).
@@ -990,6 +1069,13 @@ impl MuseWriteService {
         if action == "W5" {
             if let Some(r) = self.writes.get_mut(write_id) {
                 r.attempts += 1;
+            }
+        }
+        // W10b (busy, provisional): the attempt never started writing, so
+        // it does not count against MAX_ATTEMPTS.
+        if action == "W10b" {
+            if let Some(r) = self.writes.get_mut(write_id) {
+                r.attempts = r.attempts.saturating_sub(1);
             }
         }
         if action == "W12" {
@@ -1044,11 +1130,30 @@ impl MuseWriteService {
             let _ = self.event(write_id, WriteEvent::MuseCallRepeats);
             return self.status_of(write_id).expect("duplicate exists");
         }
-        if !valid_id(write_id) || !valid_id(note_id) {
-            return WriteStatus { write_id: write_id.to_string(), state: WriteState::Failed, reason: Some(WriteFailure::BadRequest) };
-        }
         let text_chars = text.chars().count();
-        if text.is_empty() || text_chars > MAX_TEXT_CHARS {
+        if !valid_id(write_id) || !valid_id(note_id) || text.is_empty() || text_chars > MAX_TEXT_CHARS {
+            // W4: a BadRequest failure is recorded like any other terminal
+            // outcome (I1), so get_write_status can report it and a repeat
+            // of the same id returns the existing result (W2) — as long as
+            // the write id itself is one the bridge can key a record by.
+            // The refused text is not kept.
+            if valid_id(write_id) {
+                self.writes.insert(
+                    write_id.to_string(),
+                    WriteRecord {
+                        note_id: note_id.to_string(),
+                        text: String::new(),
+                        state: WriteState::Failed,
+                        attempts: 0,
+                        delivered_chars: 0,
+                        reason: Some(WriteFailure::BadRequest),
+                        queued_at: SystemTime::now(),
+                        terminal_since: Some(SystemTime::now()),
+                    },
+                );
+                self.terminal_order.push_back(write_id.to_string());
+                return self.status_of(write_id).expect("just created");
+            }
             return WriteStatus { write_id: write_id.to_string(), state: WriteState::Failed, reason: Some(WriteFailure::BadRequest) };
         }
         // W1: create and start checking.
@@ -1056,7 +1161,7 @@ impl MuseWriteService {
         debug_assert_eq!((next, action), (WriteState::Checking, "W1"));
         self.writes.insert(
             write_id.to_string(),
-            WriteRecord { note_id: note_id.to_string(), text: text.to_string(), state: WriteState::Checking, attempts: 0, reason: None, queued_at: SystemTime::now(), terminal_since: None },
+            WriteRecord { note_id: note_id.to_string(), text: text.to_string(), state: WriteState::Checking, attempts: 0, delivered_chars: 0, reason: None, queued_at: SystemTime::now(), terminal_since: None },
         );
         // P4 + W3/W4: permission, then queue or fail.
         if !self.permissions.allows_write(note_id) {
@@ -1146,13 +1251,43 @@ impl MuseWriteService {
             return None;
         }
         let r = self.writes.get(&write_id)?;
-        Some(DeliveryFrame { write_id: write_id.clone(), note_id: note_id.to_string(), text: r.text.clone() })
+        let remaining: String = r.text.chars().skip(r.delivered_chars).collect();
+        Some(DeliveryFrame { write_id: write_id.clone(), note_id: note_id.to_string(), text: remaining, delivered_chars: r.delivered_chars })
+    }
+
+    /// W6: the plugin reports how much of the write's text (in
+    /// characters, counted from the start of the whole text) is on the
+    /// device now. Monotonic and capped at the text length; persisted,
+    /// so a disconnect or restart re-delivers only the remainder.
+    pub fn plugin_progress(&mut self, write_id: &str, delivered_chars: usize) {
+        if let Some(r) = self.writes.get_mut(write_id) {
+            let total = r.text.chars().count();
+            r.delivered_chars = r.delivered_chars.max(delivered_chars.min(total));
+        }
+        self.persist();
     }
 
     /// W9/W10/W11: the plugin answered a delivery.
     pub fn plugin_ack(&mut self, write_id: &str, ok: bool, reason: &str) -> Option<WriteStatus> {
+        self.plugin_ack_progress(write_id, ok, reason, None)
+    }
+
+    /// Like `plugin_ack`, with the plugin's final progress for this
+    /// attempt (characters from the start of the whole text).
+    pub fn plugin_ack_progress(&mut self, write_id: &str, ok: bool, reason: &str, delivered_chars: Option<usize>) -> Option<WriteStatus> {
+        if let Some(n) = delivered_chars {
+            self.plugin_progress(write_id, n);
+        }
         if ok {
+            if let Some(r) = self.writes.get_mut(write_id) {
+                r.delivered_chars = r.text.chars().count();
+            }
             return self.event(write_id, WriteEvent::Written);
+        }
+        if reason == "busy" {
+            // Provisional: busy never started writing, so the attempt
+            // does not count (W10b).
+            return self.event(write_id, WriteEvent::WriteBusy);
         }
         let status = self.event(write_id, WriteEvent::WriteFails);
         if let Some(s) = &status {
@@ -1236,22 +1371,22 @@ impl MuseWriteService {
     }
 
     /// P3: the note was deleted on the device. Permission goes Off, and
-    /// queued writes for that note fail as `note_not_found`.
+    /// queued and delivering writes for that note fail as
+    /// `note_not_found` through table 1 (W13), never by rewriting state
+    /// behind the table's back.
     pub fn note_deleted(&mut self, note_id: &str) {
         self.permissions.note_deleted(note_id);
-        let queued: Vec<String> = self.queues.get(note_id).map(|q| q.iter().cloned().collect()).unwrap_or_default();
-        for id in queued {
-            let _ = self.event(&id, WriteEvent::Cancel);
-            // Cancel is the wrong terminal for a deleted note: the spec fails
-            // them, so move the record to Failed directly.
+        let ids: Vec<String> = self
+            .writes
+            .iter()
+            .filter(|(_, r)| r.note_id == note_id && matches!(r.state, WriteState::Queued | WriteState::Delivering | WriteState::Checking))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            let _ = self.event_inner(&id, WriteEvent::NoteDeleted);
             if let Some(r) = self.writes.get_mut(&id) {
-                if r.state == WriteState::Cancelled {
-                    r.state = WriteState::Failed;
+                if r.state == WriteState::Failed {
                     r.reason = Some(WriteFailure::NoteNotFound);
-                    r.terminal_since = Some(SystemTime::now());
-                    if !self.terminal_order.contains(&id) {
-                        self.terminal_order.push_back(id.clone());
-                    }
                 }
             }
         }
@@ -1286,7 +1421,7 @@ mod tests {
 
     const ALL_WRITE_STATES: [WriteState; 7] =
         [WriteState::NoWrite, WriteState::Checking, WriteState::Queued, WriteState::Delivering, WriteState::Written, WriteState::Failed, WriteState::Cancelled];
-    const ALL_WRITE_EVENTS: [WriteEvent; 12] = [
+    const ALL_WRITE_EVENTS: [WriteEvent; 14] = [
         WriteEvent::MuseCall,
         WriteEvent::MuseCallRepeats,
         WriteEvent::Valid,
@@ -1297,6 +1432,8 @@ mod tests {
         WriteEvent::WriteFails,
         WriteEvent::Cancel,
         WriteEvent::Expire,
+        WriteEvent::NoteDeleted,
+        WriteEvent::WriteBusy,
         WriteEvent::Swept,
         WriteEvent::BridgeStops,
     ];
@@ -1314,6 +1451,7 @@ mod tests {
             (NoWrite, WriteEvent::Written) | (NoWrite, WriteEvent::WriteFails) => (NoWrite, "—"),
             (NoWrite, WriteEvent::Cancel) => (NoWrite, "×"),
             (NoWrite, WriteEvent::Expire) | (NoWrite, WriteEvent::Swept) => (NoWrite, "—"),
+            (NoWrite, WriteEvent::NoteDeleted) | (NoWrite, WriteEvent::WriteBusy) => (NoWrite, "—"),
             (NoWrite, WriteEvent::BridgeStops) => (NoWrite, "×"),
             (Checking, WriteEvent::MuseCall) => (Checking, "—"),
             (Checking, WriteEvent::MuseCallRepeats) => (Checking, "W2"),
@@ -1323,6 +1461,8 @@ mod tests {
             (Checking, WriteEvent::Written) | (Checking, WriteEvent::WriteFails) => (Checking, "—"),
             (Checking, WriteEvent::Cancel) => (Cancelled, "W7"),
             (Checking, WriteEvent::Expire) | (Checking, WriteEvent::Swept) => (Checking, "—"),
+            (Checking, WriteEvent::NoteDeleted) => (Failed, "W13"),
+            (Checking, WriteEvent::WriteBusy) => (Checking, "—"),
             (Checking, WriteEvent::BridgeStops) => (Checking, "×"),
             (Queued, WriteEvent::MuseCall) => (Queued, "—"),
             (Queued, WriteEvent::MuseCallRepeats) => (Queued, "W2"),
@@ -1333,6 +1473,8 @@ mod tests {
             (Queued, WriteEvent::Cancel) => (Cancelled, "W7"),
             (Queued, WriteEvent::Expire) => (Failed, "W8"),
             (Queued, WriteEvent::Swept) => (Queued, "—"),
+            (Queued, WriteEvent::NoteDeleted) => (Failed, "W13"),
+            (Queued, WriteEvent::WriteBusy) => (Queued, "—"),
             (Queued, WriteEvent::BridgeStops) => (Queued, "×"),
             (Delivering, WriteEvent::MuseCall) => (Delivering, "—"),
             (Delivering, WriteEvent::MuseCallRepeats) => (Delivering, "W2"),
@@ -1343,6 +1485,8 @@ mod tests {
             (Delivering, WriteEvent::WriteFails) => (Queued, "W10"),
             (Delivering, WriteEvent::Cancel) => (Cancelled, "W7"),
             (Delivering, WriteEvent::Expire) | (Delivering, WriteEvent::Swept) => (Delivering, "—"),
+            (Delivering, WriteEvent::NoteDeleted) => (Failed, "W13"),
+            (Delivering, WriteEvent::WriteBusy) => (Queued, "W10b"),
             (Delivering, WriteEvent::BridgeStops) => (Delivering, "×"),
             (Written, WriteEvent::MuseCall) => (Written, "—"),
             (Written, WriteEvent::MuseCallRepeats) => (Written, "W2"),
@@ -1352,6 +1496,7 @@ mod tests {
             (Written, WriteEvent::Cancel) => (Written, "×"),
             (Written, WriteEvent::Expire) => (Written, "×"),
             (Written, WriteEvent::Swept) => (NoWrite, "W12"),
+            (Written, WriteEvent::NoteDeleted) | (Written, WriteEvent::WriteBusy) => (Written, "×"),
             (Written, WriteEvent::BridgeStops) => (Written, "×"),
             (Failed, WriteEvent::MuseCall) => (Failed, "—"),
             (Failed, WriteEvent::MuseCallRepeats) => (Failed, "W2"),
@@ -1361,6 +1506,7 @@ mod tests {
             (Failed, WriteEvent::Cancel) => (Failed, "×"),
             (Failed, WriteEvent::Expire) => (Failed, "×"),
             (Failed, WriteEvent::Swept) => (NoWrite, "W12"),
+            (Failed, WriteEvent::NoteDeleted) | (Failed, WriteEvent::WriteBusy) => (Failed, "×"),
             (Failed, WriteEvent::BridgeStops) => (Failed, "×"),
             (Cancelled, WriteEvent::MuseCall) => (Cancelled, "—"),
             (Cancelled, WriteEvent::MuseCallRepeats) => (Cancelled, "W2"),
@@ -1370,6 +1516,7 @@ mod tests {
             (Cancelled, WriteEvent::Cancel) => (Cancelled, "×"),
             (Cancelled, WriteEvent::Expire) => (Cancelled, "×"),
             (Cancelled, WriteEvent::Swept) => (NoWrite, "W12"),
+            (Cancelled, WriteEvent::NoteDeleted) | (Cancelled, WriteEvent::WriteBusy) => (Cancelled, "×"),
             (Cancelled, WriteEvent::BridgeStops) => (Cancelled, "×"),
         }
     }
@@ -1678,5 +1825,102 @@ mod tests {
         let kept: Vec<_> = (0..20).filter(|i| s.get_write_status(&format!("w{i}")).is_some()).collect();
         assert_eq!(kept.len(), 16, "kept: {kept:?}");
         assert_eq!(kept[0], 4, "the oldest terminal writes are swept first");
+    }
+
+    #[test]
+    fn a_bad_request_failure_is_recorded_and_a_repeat_returns_it() {
+        let mut s = service();
+        s.permissions().grant("diary");
+        let st = s.append_note("w1", "diary", "");
+        assert_eq!((st.state, st.reason.clone()), (WriteState::Failed, Some(WriteFailure::BadRequest)));
+        assert_eq!(s.get_write_status("w1").unwrap().reason, Some(WriteFailure::BadRequest));
+        // W2: the same id again returns the existing failure, even with good text now.
+        let again = s.append_note("w1", "diary", "good text");
+        assert_eq!((again.state, again.reason), (WriteState::Failed, Some(WriteFailure::BadRequest)));
+        assert_eq!(s.next_queued("diary"), None);
+    }
+
+    #[test]
+    fn busy_does_not_consume_an_attempt() {
+        let mut s = service();
+        s.permissions().grant("diary");
+        s.append_note("w1", "diary", "x");
+        for _ in 0..5 {
+            assert!(s.plugin_ready("diary").is_some());
+            let st = s.plugin_ack("w1", false, "busy").unwrap();
+            assert_eq!(st.state, WriteState::Queued, "busy goes back to the queue");
+        }
+        // Still deliverable, and a real failure still retries normally.
+        assert!(s.plugin_ready("diary").is_some());
+        assert_eq!(s.plugin_ack("w1", false, "write_failed").unwrap().state, WriteState::Queued);
+    }
+
+    #[test]
+    fn partial_delivery_resends_only_the_remainder() {
+        let mut s = service();
+        s.permissions().grant("diary");
+        s.append_note("w1", "diary", "abcdef");
+        let frame = s.plugin_ready("diary").unwrap();
+        assert_eq!((frame.text.as_str(), frame.delivered_chars), ("abcdef", 0));
+        // The plugin wrote "abc", then the session ended (W6).
+        s.plugin_progress("w1", 3);
+        s.plugin_leaves("w1").unwrap();
+        let frame = s.plugin_ready("diary").unwrap();
+        assert_eq!((frame.text.as_str(), frame.delivered_chars), ("def", 3), "the written part is not sent again");
+        // Progress is monotonic and capped.
+        s.plugin_progress("w1", 2);
+        s.plugin_progress("w1", 99);
+        s.plugin_leaves("w1").unwrap();
+        let frame = s.plugin_ready("diary").unwrap();
+        assert_eq!(frame.text, "", "everything is already on the device");
+        assert_eq!(s.plugin_ack("w1", true, "").unwrap().state, WriteState::Written);
+    }
+
+    #[test]
+    fn note_deleted_fails_queued_and_delivering_writes_through_the_table() {
+        let mut s = service();
+        s.permissions().grant("diary");
+        s.append_note("w1", "diary", "one");
+        s.append_note("w2", "diary", "two");
+        assert!(s.plugin_ready("diary").is_some()); // w1 Delivering, w2 Queued
+        s.note_deleted("diary");
+        for id in ["w1", "w2"] {
+            let st = s.get_write_status(id).unwrap();
+            assert_eq!((st.state, st.reason), (WriteState::Failed, Some(WriteFailure::NoteNotFound)), "{id}");
+        }
+        assert_eq!(s.next_queued("diary"), None);
+        assert!(!s.allows_write("diary"));
+    }
+
+    #[test]
+    fn maintenance_expires_and_sweeps_while_running() {
+        let mut s = service();
+        s.permissions().grant("diary");
+        s.append_note("w1", "diary", "x");
+        // Age the queued write past the 7-day retention by hand.
+        s.writes.get_mut("w1").unwrap().queued_at = SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+        s.maintenance();
+        let st = s.get_write_status("w1").unwrap();
+        assert_eq!((st.state, st.reason), (WriteState::Failed, Some(WriteFailure::Expired)));
+    }
+
+    #[test]
+    fn a_save_failure_is_reported_and_recovery_is_reported_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = service();
+        // A directory where the snapshot file should be: saving fails.
+        let bad = dir.path().join("muse-writes.json");
+        std::fs::create_dir_all(&bad).unwrap();
+        s.set_store(bad);
+        s.grant_note("diary");
+        assert!(s.last_save_error().is_some());
+        let line = s.take_save_log().expect("the failure is reported, not silent");
+        assert!(line.contains("saving the snapshot failed"), "{line}");
+        // Point at a writable path: the next save recovers and says so.
+        s.set_store(dir.path().join("ok").join("muse-writes.json"));
+        s.grant_note("other");
+        assert!(s.last_save_error().is_none());
+        let line = s.take_save_log().expect("the recovery is reported");
+        assert!(line.contains("recovered"), "{line}");
     }
 }

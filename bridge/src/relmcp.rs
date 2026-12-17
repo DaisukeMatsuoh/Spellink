@@ -479,6 +479,21 @@ pub fn dispatch(service: &mut MuseWriteService, tool: &str, args: &Value) -> Res
         }
         "get_write_status" => {
             let write_id = arg_str(args, "write_id")?;
+            // Only a permitted note's writes may be asked about (decided
+            // 2026-12-17): a write whose note is Off or Suspended is
+            // refused, like read_note / append_note. A write that already
+            // failed as bad_request / not_permitted reports that failure
+            // instead — it carries no note content either way.
+            if let Some(status) = service.get_write_status(write_id) {
+                let already_refused = matches!(status.reason, Some(WriteFailure::BadRequest) | Some(WriteFailure::NotPermitted));
+                if !already_refused {
+                    if let Some(note_id) = service.write_note_id(write_id) {
+                        if !service.allows_write(&note_id) {
+                            return Err(McpError::new("not_permitted", "get_write_status failed: not_permitted"));
+                        }
+                    }
+                }
+            }
             match service.get_write_status(write_id) {
                 Some(status) => {
                     let mut out = serde_json::json!({"write_id": status.write_id, "status": status.state_str()});
@@ -897,6 +912,13 @@ mod tests {
         dispatch(&mut s, "append_note", &serde_json::json!({"write_id": "w1", "note_id": "diary", "text": "x"})).unwrap();
         let st = dispatch(&mut s, "get_write_status", &serde_json::json!({"write_id": "w1"})).unwrap();
         assert_eq!(st["status"], "queued");
+        // Once the note is no longer permitted, the status is refused.
+        s.permissions().revoke("diary");
+        assert_eq!(dispatch(&mut s, "get_write_status", &serde_json::json!({"write_id": "w1"})).unwrap_err().code, "not_permitted");
+        // Suspended (kill switch) is refused the same way.
+        s.permissions().grant("diary");
+        s.kill_switch_on();
+        assert_eq!(dispatch(&mut s, "get_write_status", &serde_json::json!({"write_id": "w1"})).unwrap_err().code, "not_permitted");
     }
 
     #[test]

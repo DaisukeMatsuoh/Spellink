@@ -2,6 +2,8 @@ import {MAX_EXTRA_PAGES, parseFrame} from '../src/frames';
 import {
   MAX_MUSE_TEXT_CHARS,
   grantNote,
+  musePermissionToggleEnabled,
+  museSupportedFromWelcome,
   museWriteAckMessage,
   parsePermittedNotes,
   permittedNotesMessage,
@@ -52,6 +54,31 @@ describe('the permitted-note list', () => {
       notes: [],
     });
     expect(permittedNotesMessage(['bad id'])).toBeNull();
+  });
+});
+
+describe('whether the bridge offers Muse writes (backward compatibility)', () => {
+  it('only an explicit true in the welcome counts', () => {
+    expect(museSupportedFromWelcome(true)).toBe(true);
+    // An older bridge sends no such field at all.
+    expect(museSupportedFromWelcome(undefined)).toBe(false);
+    expect(museSupportedFromWelcome(false)).toBe(false);
+    // A damaged value must not enable the toggle either.
+    expect(museSupportedFromWelcome('true')).toBe(false);
+    expect(museSupportedFromWelcome(1)).toBe(false);
+    expect(museSupportedFromWelcome(null)).toBe(false);
+  });
+
+  it('the toggle needs support, a connection, and an open note', () => {
+    // A current bridge with nothing permitted yet: the permitted list is
+    // empty, but the toggle must still work so the user can grant the
+    // first note. The list itself is not part of this decision.
+    expect(musePermissionToggleEnabled(true, true, 'diary')).toBe(true);
+    // An older bridge: no toggle, so the plugin never sends it a
+    // musePermissions or museReady frame it would close over.
+    expect(musePermissionToggleEnabled(false, true, 'diary')).toBe(false);
+    expect(musePermissionToggleEnabled(true, false, 'diary')).toBe(false);
+    expect(musePermissionToggleEnabled(true, true, null)).toBe(false);
   });
 });
 

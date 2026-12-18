@@ -115,6 +115,8 @@ export const STRINGS = {
       'Only for the note that is open now. The bridge remembers the list; the plugin cannot store it on the device. Muse writes only into notes you permit here.',
     musePermissionNoNote:
       'Open the settings from inside a note to change this.',
+    musePermissionUnsupported:
+      'This bridge does not support Muse writes yet, so this cannot be changed here. Update the bridge to use it.',
     sectionData: 'Data',
     sectionSupport: 'Support',
   },
@@ -230,6 +232,8 @@ export const STRINGS = {
     musePermissionHelp:
       'いま開いているノートだけです。許可の一覧はブリッジが保存します（プラグインは端末に保存できません）。Muse からの書き込みは、ここで許可したノートだけに届きます。',
     musePermissionNoNote: 'ノートの中から設定を開くと、切り替えられます。',
+    musePermissionUnsupported:
+      'このブリッジは Muse からの書き込みに対応していないため、ここでは変更できません。ブリッジを更新してください。',
     sectionData: 'データ',
     sectionSupport: 'サポート',
   },
@@ -346,6 +350,8 @@ export const STRINGS = {
       'Solo para la nota abierta ahora. El puente recuerda la lista; el plugin no puede guardarla en el dispositivo. Muse solo escribe en las notas que permitas aquí.',
     musePermissionNoNote:
       'Abre los ajustes desde dentro de una nota para cambiarlo.',
+    musePermissionUnsupported:
+      'Este puente aún no admite la escritura de Muse, así que esto no se puede cambiar aquí. Actualiza el puente para usarlo.',
     sectionData: 'Datos',
     sectionSupport: 'Soporte',
   },
@@ -463,6 +469,8 @@ export const STRINGS = {
       'Uniquement pour la note ouverte. Le pont conserve la liste ; le plugin ne peut pas la stocker sur l’appareil. Muse n’écrit que dans les notes autorisées ici.',
     musePermissionNoNote:
       'Ouvrez les réglages depuis une note pour modifier ce réglage.',
+    musePermissionUnsupported:
+      'Ce pont ne prend pas encore en charge l’écriture de Muse, ce réglage ne peut donc pas être modifié ici. Mettez le pont à jour pour l’utiliser.',
     sectionData: 'Données',
     sectionSupport: 'Assistance',
   },

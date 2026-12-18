@@ -14,6 +14,7 @@ import {forgetThisNote} from '../forget';
 import {MuseDelivery} from '../museDelivery';
 import {
   grantNote,
+  musePermissionToggleEnabled,
   parsePermittedNotes,
   permittedNotesMessage,
   revokeNote,
@@ -45,6 +46,12 @@ export function SettingsScreen() {
    * every change. The plugin cannot persist this on the device, so the
    * bridge is the list's home. */
   const [permitted, setPermitted] = useState<string[]>([]);
+  /** Whether the connected bridge offers Muse-initiated writes at all,
+   * as its welcome said. An older bridge does not say so, and would drop
+   * the connection on the `musePermissions` frame the toggle sends, so
+   * the toggle stays disabled (with a notice) until a bridge that
+   * supports Muse writes is connected. */
+  const [museSupported, setMuseSupported] = useState(false);
   /** The note that is open now (its file path is the note id the bridge
    * uses); null when the settings were opened from the plugin list. */
   const [currentNote, setCurrentNote] = useState<string | null>(null);
@@ -80,13 +87,14 @@ export function SettingsScreen() {
       // frames above keep working as before.
       delivery = new MuseDelivery({
         send: m => c?.send(m),
-        settings: () => settingsRef.current ?? {
-          showProgress: false,
-          lineTilt: true,
-          thinkingAnimation: false,
-          avoidOverwriting: false,
-          busyNotice: true,
-        },
+        settings: () =>
+          settingsRef.current ?? {
+            showProgress: false,
+            lineTilt: true,
+            thinkingAnimation: false,
+            avoidOverwriting: false,
+            busyNotice: true,
+          },
         permittedNotes: () => permittedRef.current,
         askFinished: () => getAskState().finished,
       });
@@ -110,6 +118,7 @@ export function SettingsScreen() {
       };
       c.onClose = () => delivery?.stop();
       setConn(c);
+      setMuseSupported(c.museSupported);
       setDestination(c.provider);
       setBridgeVersion(c.bridgeVersion);
       setSettings(c.settings);
@@ -125,9 +134,11 @@ export function SettingsScreen() {
         .then(ctx => {
           setCurrentNote(ctx.filePath);
           // The note is open and permitted: tell the bridge this
-          // connection can take a delivery for it (W5).
-          if (seeded.includes(ctx.filePath)) {
-            c?.send({type: 'museReady', note: ctx.filePath});
+          // connection can take a delivery for it (W5). Never to a
+          // bridge without Muse support: it does not know the frame
+          // and would close the connection.
+          if (c?.museSupported && seeded.includes(ctx.filePath)) {
+            c.send({type: 'museReady', note: ctx.filePath});
           }
         })
         .catch(() => setCurrentNote(null));
@@ -160,8 +171,8 @@ export function SettingsScreen() {
    * bridge, which saves it. MCP cannot change permission. */
   const toggleMusePermission = useCallback(
     (granted: boolean) => {
-      if (!conn || !currentNote) {
-        return;
+      if (!conn || !currentNote || !conn.museSupported) {
+        return; // an older bridge would drop the connection on this frame
       }
       const next = granted
         ? grantNote(permitted, currentNote)
@@ -277,14 +288,18 @@ export function SettingsScreen() {
             label={t('musePermissionLabel')}
             help={t('musePermissionHelp')}
             value={!!currentNote && permitted.includes(currentNote)}
-            disabled={!conn || !currentNote}
+            disabled={
+              !musePermissionToggleEnabled(museSupported, !!conn, currentNote)
+            }
             onChange={() =>
               toggleMusePermission(
                 !(!!currentNote && permitted.includes(currentNote)),
               )
             }
           />
-          {!currentNote ? (
+          {conn && !museSupported ? (
+            <Text style={styles.help}>{t('musePermissionUnsupported')}</Text>
+          ) : !currentNote ? (
             <Text style={styles.help}>{t('musePermissionNoNote')}</Text>
           ) : null}
         </Section>

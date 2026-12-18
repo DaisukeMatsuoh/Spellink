@@ -359,6 +359,9 @@ impl Session {
                 protocol: protocol::VERSION,
                 settings: (self.deps.settings)(),
                 muse_permitted,
+                // The capability signal is always sent (see Welcome):
+                // true exactly when this bridge can take Muse writes.
+                muse_supported: self.deps.muse_write.is_some(),
             });
             self.serve_messages(&mut rx).await;
         }

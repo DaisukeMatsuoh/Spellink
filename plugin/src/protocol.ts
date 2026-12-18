@@ -124,8 +124,16 @@ export type BridgeMessage =
       protocol: number;
       settings?: Settings;
       /** The notes the bridge already permits Muse to write in (ADR 0025):
-       * the plugin seeds its permission toggle from this on connect. */
+       * the plugin seeds its permission toggle from this on connect.
+       * Omitted when nothing is permitted yet. */
       musePermitted?: string[];
+      /** Whether the bridge offers Muse-initiated writes at all. Always
+       * sent by a bridge that knows Muse writes, even when nothing is
+       * permitted yet; absent from an older bridge, which would drop the
+       * connection on a `musePermissions` frame it does not know. The
+       * settings screen disables its permission toggle unless this is
+       * true. */
+      museSupported?: boolean;
     }
   | {type: 'settings'; settings: Settings}
   | {type: 'historyCleared'; notes: number}

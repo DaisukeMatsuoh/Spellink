@@ -321,13 +321,13 @@
       "lineTilt": false,
       "showProgress": false,
       "thinkingAnimation": false,
-      "tiltDegrees": 0
+      "tiltDegrees": 0.0
     },
     "type": "settings"
   },
   {
     "id": "g2",
-    "idleMs": 20,
+    "idleMs": 21,
     "phase": "starting",
     "stage": "alive",
     "type": "status"
@@ -351,6 +351,7 @@
   },
   {
     "bridge": "test",
+    "museSupported": false,
     "protocol": 1,
     "provider": "test AI",
     "settings": {
@@ -361,7 +362,7 @@
       "lineTilt": false,
       "showProgress": false,
       "thinkingAnimation": false,
-      "tiltDegrees": 0
+      "tiltDegrees": 0.0
     },
     "type": "welcome",
     "version": "0"

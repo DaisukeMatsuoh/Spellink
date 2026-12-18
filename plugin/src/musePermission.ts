@@ -44,6 +44,28 @@ export const MAX_MUSE_TEXT_CHARS = 2000;
 /** The most notes one sync may carry (the bridge's `MAX_PERSISTED_NOTES`). */
 export const MAX_PERMITTED_NOTES = 512;
 
+/** Whether the bridge offers Muse-initiated writes, from its welcome.
+ * Only an explicit `true` counts: an older bridge sends no such field
+ * (and drops the connection on a `musePermissions` frame it does not
+ * know), and a damaged value must not enable the toggle either. This is
+ * separate from the permitted list, which a current bridge omits when
+ * nothing is permitted yet — the toggle must still work then. */
+export function museSupportedFromWelcome(raw: unknown): boolean {
+  return raw === true;
+}
+
+/** Whether the settings screen's permission toggle may be used: the
+ * bridge must offer Muse writes, a connection must be up, and a note
+ * must be open. When this is false the plugin sends no `musePermissions`
+ * and no `museReady` — an older bridge would close the connection. */
+export function musePermissionToggleEnabled(
+  museSupported: boolean,
+  hasConnection: boolean,
+  currentNote: string | null,
+): boolean {
+  return museSupported && hasConnection && currentNote !== null;
+}
+
 /** The permitted notes, sorted, with no duplicates. */
 export function normalizeNotes(notes: readonly string[]): string[] {
   return [...new Set(notes)].sort();
@@ -125,11 +147,7 @@ export function museWriteProgressMessage(
   id: string,
   writtenChars: number,
 ): Extract<ClientMessage, {type: 'museWriteProgress'}> | null {
-  if (
-    !validNoteId(id) ||
-    !Number.isInteger(writtenChars) ||
-    writtenChars < 0
-  ) {
+  if (!validNoteId(id) || !Number.isInteger(writtenChars) || writtenChars < 0) {
     return null;
   }
   return {type: 'museWriteProgress', id, writtenChars};

@@ -61,6 +61,27 @@ async fn welcome_names_the_notes_the_bridge_already_permits() {
     let w = c.recv().await.expect("welcome");
     assert_eq!(w["type"], "welcome");
     assert_eq!(w["musePermitted"], json!(["diary"]), "{w}");
+    assert_eq!(w["museSupported"], json!(true), "the capability signal is always sent: {w}");
+}
+
+#[tokio::test]
+async fn welcome_signals_muse_support_even_when_nothing_is_permitted_yet() {
+    // Backward compatibility: a current bridge with an empty permitted
+    // list omits `musePermitted`, exactly like an older bridge without
+    // Muse support. The always-sent `museSupported` is what tells them
+    // apart, so the plugin can enable its toggle here (and only here).
+    let svc = service();
+    let s2 = svc.clone();
+    let url = start_with(ai(|_, _, _, _| async { Ok(String::new()) }), move |d| {
+        d.muse_write = Some(s2);
+    })
+    .await;
+    let mut c = Client::connect(&url).await;
+    c.send(hello()).await;
+    let w = c.recv().await.expect("welcome");
+    assert_eq!(w["type"], "welcome");
+    assert!(w.get("musePermitted").is_none(), "nothing permitted: the list is omitted: {w}");
+    assert_eq!(w["museSupported"], json!(true), "but support is still signalled: {w}");
 }
 
 #[tokio::test]
@@ -71,6 +92,7 @@ async fn welcome_without_a_muse_service_names_no_notes() {
     let w = c.recv().await.expect("welcome");
     assert_eq!(w["type"], "welcome");
     assert!(w.get("musePermitted").is_none(), "nothing permitted: the field is omitted: {w}");
+    assert_eq!(w["museSupported"], json!(false), "no Muse service: the signal says so: {w}");
 }
 
 #[tokio::test]

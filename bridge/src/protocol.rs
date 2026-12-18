@@ -184,6 +184,16 @@ pub struct Welcome {
     /// an older plugin ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "musePermitted")]
     pub muse_permitted: Vec<String>,
+    /// Whether this bridge offers Muse-initiated writes at all (ADR 0025).
+    /// Always sent, even when nothing is permitted yet: `musePermitted`
+    /// alone cannot tell "an older bridge without Muse support" (which
+    /// drops the connection on an unknown `musePermissions` frame) from
+    /// "a current bridge where nothing is permitted yet" (the field is
+    /// omitted then). The plugin disables its permission toggle and sends
+    /// no Muse frames unless this is true. An older plugin reads only the
+    /// welcome fields it knows, so the extra field is ignored there.
+    #[serde(rename = "museSupported")]
+    pub muse_supported: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -347,12 +357,19 @@ mod tests {
 
     #[test]
     fn the_welcome_names_the_notes_muse_may_already_write_in() {
-        let w = Welcome { kind: "welcome", bridge: "b".into(), provider: String::new(), version: "0".into(), protocol: 1, settings: Settings::default(), muse_permitted: vec!["diary".into()] };
-        assert_eq!(serde_json::to_string(&w).unwrap(), r#"{"type":"welcome","bridge":"b","version":"0","protocol":1,"settings":{"showProgress":false,"lineTilt":false,"tiltDegrees":0.0,"thinkingAnimation":false,"fullWidthSpacing":0,"halfWidthSpacing":0,"avoidOverwriting":false,"busyNotice":false},"musePermitted":["diary"]}"#);
-        // Nothing permitted: the field is omitted, so an older plugin
-        // ignores it instead of choking on a new field.
-        let w = Welcome { kind: "welcome", bridge: "b".into(), provider: String::new(), version: "0".into(), protocol: 1, settings: Settings::default(), muse_permitted: vec![] };
-        assert!(!serde_json::to_string(&w).unwrap().contains("musePermitted"));
+        let w = Welcome { kind: "welcome", bridge: "b".into(), provider: String::new(), version: "0".into(), protocol: 1, settings: Settings::default(), muse_permitted: vec!["diary".into()], muse_supported: true };
+        assert_eq!(serde_json::to_string(&w).unwrap(), r#"{"type":"welcome","bridge":"b","version":"0","protocol":1,"settings":{"showProgress":false,"lineTilt":false,"tiltDegrees":0.0,"thinkingAnimation":false,"fullWidthSpacing":0,"halfWidthSpacing":0,"avoidOverwriting":false,"busyNotice":false},"musePermitted":["diary"],"museSupported":true}"#);
+        // Nothing permitted yet: `musePermitted` is omitted, but the
+        // capability signal is still sent, so the plugin can tell this
+        // bridge apart from an older bridge without Muse support (whose
+        // welcome carries neither field).
+        let w = Welcome { kind: "welcome", bridge: "b".into(), provider: String::new(), version: "0".into(), protocol: 1, settings: Settings::default(), muse_permitted: vec![], muse_supported: true };
+        let json = serde_json::to_string(&w).unwrap();
+        assert!(!json.contains("musePermitted"), "{json}");
+        assert!(json.contains(r#""museSupported":true"#), "{json}");
+        // No Muse service: the signal says so, explicitly.
+        let w = Welcome { kind: "welcome", bridge: "b".into(), provider: String::new(), version: "0".into(), protocol: 1, settings: Settings::default(), muse_permitted: vec![], muse_supported: false };
+        assert!(serde_json::to_string(&w).unwrap().contains(r#""museSupported":false"#));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //   wave.md       -> src/waveTable.generated.ts
 //   page-turn.md  -> src/insertTable.generated.ts, src/writeTable.generated.ts
 //   bridge-run.md -> ../bridge/src/server/run_table.rs
+//   ai-warm.md    -> ../bridge/src/provider/warm_table.rs
 //   pairing.md    -> ../bridge/src/devices/table.rs (record), src/pairTable.generated.ts (device)
 //   lan-cert.md   -> ../bridge/src/lan/reg_table.rs (registration), ../bridge/src/lan/cert_table.rs (certificate)
 'use strict';
@@ -25,6 +26,7 @@ const SPECS = [
   {md: 'pairing.md', out: '../../bridge/src/devices/table.rs', lang: 'rust', sections: PAIRING('記録'), rs: {t: 'Dev'}},
   {md: 'lan-cert.md', out: '../../bridge/src/lan/reg_table.rs', lang: 'rust', sections: PAIRING('登録'), rs: {t: 'Reg'}},
   {md: 'lan-cert.md', out: '../../bridge/src/lan/cert_table.rs', lang: 'rust', sections: PAIRING('証明書'), rs: {t: 'Cert'}},
+  {md: 'ai-warm.md', out: '../../bridge/src/provider/warm_table.rs', lang: 'rust', sections: DEFAULT_SECTIONS, rs: {t: 'Warm'}},
   {md: 'pairing.md', out: '../src/pairTable.generated.ts', upper: 'PAIR', pascal: 'Pair', sections: PAIRING('端末')},
 ];
 

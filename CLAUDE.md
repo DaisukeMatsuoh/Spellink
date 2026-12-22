@@ -3,6 +3,7 @@
 Supernote（e-ink 手帳）用プラグイン。手書きをラッソで囲むと Claude に質問し、回答を筆跡としてページに書き戻す。
 
 - 作業開始時は必ず `docs/notes/progress/README.md` を読み、作業の区切りで更新する（セッションをまたいだ引き継ぎ用）。
+- **速さの目標は「質問してから最初の一画が現れるまで」。回答を一画ずつ書く速さは演出（このプロジェクトの価値）で、縮めない・一括表示に寄せない**（ADR 0003 の追記 2026-11-29）。
 - 設計判断は `docs/decisions/` に ADR として追加する。調査・メモは `docs/notes/`。
 - ドキュメントは日本語で書く。
 - ブリッジ・中継・名前サービスは Rust の 1 つのバイナリ（`bridge/`、`cargo`。ADR 0018。以前は Go で、git の履歴にある）。運営の構成（自前の TLS と DNS、scratch、トークンなし）は ADR 0017・0019 と `docs/guides/architecture.md`。プラグインは React Native（`plugin/`、`npm run build`）。

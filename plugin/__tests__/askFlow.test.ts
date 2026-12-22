@@ -1,8 +1,9 @@
-import {fakeNote} from '../__mocks__/sn-plugin-lib';
+import {fakeNote, PluginFileAPI} from '../__mocks__/sn-plugin-lib';
 import {t} from '../src/i18n';
 import {
   AskFlow,
   rememberSettings,
+  forgetSettings,
   setQuietMsForTests,
   type AskState,
 } from '../src/askFlow';
@@ -157,6 +158,49 @@ describe('AskFlow', () => {
     expect(
       fakeNote.strokes(0).filter(e => e.uuid.startsWith('new-')),
     ).toHaveLength(2);
+  });
+
+  it('after a page turn it checks that the new page holds every stroke written to it, and says so', async () => {
+    mockScript = (send, id) => {
+      send(line(id, 0, 0, [stroke(), stroke()]));
+      send(line(id, 1, 1, [stroke(), stroke(), stroke()]));
+      send(done(id));
+    };
+    const last = await run(layout);
+    expect(last.failed).toBeFalsy();
+    expect(answerStrokes(1)).toHaveLength(3);
+    const events = dumpTrace();
+    expect(events.find(e => e.k === 'ask.viewing')).toBeDefined();
+    expect(events.find(e => e.k === 'ask.verify')?.d).toMatchObject({
+      wrote: 3,
+      found: 3,
+      lost: 0,
+    });
+  });
+
+  it('records the strokes that went missing after they were accepted', async () => {
+    mockScript = (send, id) => {
+      send(line(id, 0, 1, [stroke(), stroke(), stroke()]));
+      send(done(id));
+    };
+    // the saved page holds only one of the three strokes that were accepted
+    const real = PluginFileAPI.getElements;
+    const spy = jest
+      .spyOn(PluginFileAPI, 'getElements')
+      .mockImplementation(async (page: number) => {
+        const r = await real(page);
+        return page === 1 ? {...r, result: r.result.slice(0, 1)} : r;
+      });
+    try {
+      await run(layout);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(dumpTrace().find(e => e.k === 'ask.verify')?.d).toMatchObject({
+      wrote: 3,
+      found: 1,
+      lost: 2,
+    });
   });
 
   it('tells the bridge which note the question was written in, so it can continue the conversation', async () => {
@@ -616,6 +660,33 @@ describe('thinking animation setting', () => {
   });
 });
 
+describe('thinking animation on the first question since the plugin started', () => {
+  beforeEach(() => fakeNote.reset());
+
+  const firstQuestion = async (animation: boolean) => {
+    forgetSettings(); // as after a restart or a reinstall: no bridge has answered yet
+    mockBridgeSettings = {...mockBridgeSettings, thinkingAnimation: animation};
+    mockScript = () => {}; // the bridge never answers: we look at the page while it "thinks"
+    const flow = new AskFlow(() => {});
+    const running = flow.runWithQuestion('q', layout, ctx);
+    await pause(1500);
+    const waves = waveStrokes(0).length;
+    flow.cancel();
+    await running.catch(() => {});
+    return {waves, left: waveStrokes(0).length};
+  };
+
+  it('draws the wave once the bridge says the user wants it, and leaves none behind', async () => {
+    const r = await firstQuestion(true);
+    expect(r.waves).toBeGreaterThanOrEqual(1);
+    expect(r.left).toBe(0);
+  });
+
+  it('draws nothing when the bridge says the user turned it off', async () => {
+    expect((await firstQuestion(false)).waves).toBe(0);
+  });
+});
+
 // Every test starts from the defaults, whatever an earlier one remembered.
 beforeEach(() => {
   mockBridgeSettings = {
@@ -841,5 +912,211 @@ describe('reconnecting (docs/spec/ask-flow.md, S5)', () => {
     const seen = await states();
     expect(seen[seen.length - 1].finished).toBe(true);
     expect(spy).toHaveBeenCalledTimes(1); // never reconnected
+  });
+});
+
+describe('connecting while the text is recognised (docs/spec/ask-flow.md, A19)', () => {
+  const comm = require('../__mocks__/sn-plugin-lib').PluginCommAPI;
+  const bridge = require('../src/bridgeClient');
+  const settings = {
+    showProgress: false,
+    lineTilt: true,
+    thinkingAnimation: false,
+    avoidOverwriting: false,
+    busyNotice: true,
+  };
+  /** A connection that records what is done to it. */
+  const recorded = () => {
+    const c = {
+      name: 'fake',
+      settings,
+      closed: 0,
+      asked: 0,
+      sent: [] as {type: string; lang?: string; layout?: unknown}[],
+      onMessage: (_m: BridgeMessage) => {},
+      onClose: (_r: string) => {},
+      onBad: (_r: string) => {},
+      close() {
+        c.closed++;
+      },
+      send(m: {type: string; id: string; lang?: string; layout?: unknown}) {
+        c.sent.push(m);
+        if (m.type === 'ask') {
+          c.asked++;
+          setTimeout(() => {
+            c.onMessage(line(m.id, 0, 0, [stroke()]));
+            c.onMessage(done(m.id));
+          }, 0);
+        }
+      },
+    };
+    return c;
+  };
+  /** Recognition that takes `ms` and then gives `text`. */
+  const slowRecognition = (ms: number, text: string | null) =>
+    jest.spyOn(comm, 'recognizeElements').mockImplementation(async () => {
+      await pause(ms);
+      return {success: true, result: text};
+    });
+
+  beforeEach(() => {
+    fakeNote.reset();
+    fakeNote.ocrResult = 'hello';
+    fakeNote.lasso = [{type: 0} as never]; // something to recognise
+    forgetSettings();
+    rememberSettings(settings);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('the connection is being made before the recognition has finished', async () => {
+    const order: string[] = [];
+    slowRecognition(150, 'hello');
+    jest.spyOn(bridge, 'connectFirst').mockImplementation(async () => {
+      order.push('connect');
+      return recorded() as never;
+    });
+    const flow = new AskFlow(() => {});
+    void flow.run();
+    await pause(80); // the recognition is still running
+    expect(order).toEqual(['connect']);
+    await pause(400);
+  });
+
+  it('a question that is recognised asks over that connection, once', async () => {
+    const c = recorded();
+    const connect = jest
+      .spyOn(bridge, 'connectFirst')
+      .mockImplementation(async () => c as never);
+    slowRecognition(50, 'hello');
+    const states: AskState[] = [];
+    await new AskFlow(s => states.push(s)).run();
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(c.asked).toBe(1);
+    expect(states[states.length - 1].failed).toBeFalsy();
+  });
+
+  it('nothing recognised (A5): the connection made meanwhile is closed, and the user is told about the text, not the bridge', async () => {
+    const c = recorded();
+    jest
+      .spyOn(bridge, 'connectFirst')
+      .mockImplementation(async () => c as never);
+    slowRecognition(30, null);
+    const states: AskState[] = [];
+    await new AskFlow(s => states.push(s)).run();
+    expect(c.asked).toBe(0);
+    expect(c.closed).toBeGreaterThan(0);
+    expect(states[states.length - 1].message).toBe(t('noText'));
+  });
+
+  it('nothing recognised and no bridge: still the text that is reported', async () => {
+    jest.spyOn(bridge, 'connectFirst').mockRejectedValue(new Error('refused'));
+    slowRecognition(30, null);
+    const states: AskState[] = [];
+    await new AskFlow(s => states.push(s)).run();
+    expect(states[states.length - 1].message).toBe(t('noText'));
+  });
+
+  it('no bridge: the failure is reported once the text is recognised, with the usual message', async () => {
+    jest.spyOn(bridge, 'connectFirst').mockRejectedValue(new Error('refused'));
+    slowRecognition(30, 'hello');
+    const states: AskState[] = [];
+    await new AskFlow(s => states.push(s)).run();
+    const last = states[states.length - 1];
+    expect(last.failed).toBe(true);
+    expect(last.finished).toBe(true);
+    expect(dumpTrace().find(e => e.k === 'ask.never')).toBeUndefined();
+  });
+
+  it('cancelled while recognising: the connection is closed, also when it arrives later', async () => {
+    const c = recorded();
+    jest.spyOn(bridge, 'connectFirst').mockImplementation(async () => {
+      await pause(120); // the connection takes longer than the cancel
+      return c as never;
+    });
+    slowRecognition(300, 'hello');
+    const flow = new AskFlow(() => {});
+    const running = flow.run();
+    await pause(30);
+    flow.cancel();
+    await running;
+    await pause(200);
+    expect(c.asked).toBe(0);
+    expect(c.closed).toBeGreaterThan(0);
+  });
+
+  it('reports the steps toward the first stroke once, with the time that matters', async () => {
+    const c = recorded();
+    jest
+      .spyOn(bridge, 'connectFirst')
+      .mockImplementation(async () => c as never);
+    slowRecognition(40, 'hello');
+    await new AskFlow(() => {}).run();
+    const timelines = dumpTrace().filter(e => e.k === 'ask.timeline');
+    expect(timelines).toHaveLength(1);
+    const d = timelines[0].d as Record<string, number>;
+    expect(d.recognizeMs).toBeGreaterThanOrEqual(30);
+    expect(d.connectWaitMs).toBeLessThan(d.recognizeMs); // the connection was ready in the meantime
+    expect(d.totalMs).toBeGreaterThanOrEqual(d.recognizeMs);
+    expect(Object.keys(d)).toEqual(
+      expect.arrayContaining(['toAskMs', 'firstLineMs', 'writeMs', 'totalMs']),
+    );
+  });
+
+  it('tells the bridge a question is coming while the text is recognised, with the language of the last question', async () => {
+    const c = recorded();
+    jest
+      .spyOn(bridge, 'connectFirst')
+      .mockImplementation(async () => c as never);
+    slowRecognition(150, 'hello');
+    const running = new AskFlow(() => {}).run();
+    await pause(60); // connected, still recognising
+    const early = c.sent.filter(m => m.type === 'prepare');
+    expect(early).toHaveLength(1);
+    expect(early[0].layout).toBeDefined();
+    expect(['ja', 'en']).toContain(early[0].lang);
+    await running;
+    expect(c.sent.filter(m => m.type === 'prepare')).toHaveLength(1); // once
+    // an English question was asked: the next one is expected in English
+    const next = recorded();
+    jest
+      .spyOn(bridge, 'connectFirst')
+      .mockImplementation(async () => next as never);
+    fakeNote.ocrResult = 'what time is it';
+    slowRecognition(120, 'what time is it');
+    const again = new AskFlow(() => {}).run();
+    await pause(60);
+    expect(next.sent.find(m => m.type === 'prepare')?.lang).toBe('en');
+    await again;
+  });
+
+  it('does not tell the bridge when the text is known before the connection is there', async () => {
+    const c = recorded();
+    jest.spyOn(bridge, 'connectFirst').mockImplementation(async () => {
+      await pause(150); // slower than the recognition
+      return c as never;
+    });
+    slowRecognition(20, 'hello');
+    await new AskFlow(() => {}).run();
+    expect(c.sent.filter(m => m.type === 'prepare')).toHaveLength(0);
+    expect(c.asked).toBe(1);
+  });
+
+  it('the connection drops while the text is recognised: it is made again and the question is asked once', async () => {
+    const first = recorded();
+    const second = recorded();
+    const connect = jest
+      .spyOn(bridge, 'connectFirst')
+      .mockImplementationOnce(async () => first as never)
+      .mockImplementation(async () => second as never);
+    slowRecognition(150, 'hello');
+    const states: AskState[] = [];
+    const running = new AskFlow(s => states.push(s)).run();
+    await pause(60);
+    first.onClose('gone'); // the relay dropped it in the meantime
+    await running;
+    expect(first.asked).toBe(0);
+    expect(second.asked).toBe(1);
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(states[states.length - 1].failed).toBeFalsy();
   });
 });

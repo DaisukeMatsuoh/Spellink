@@ -858,9 +858,12 @@ async fn an_answer_that_outgrows_its_pages_is_cut_and_the_ai_is_stopped() {
     tokio::time::timeout(Duration::from_secs(5), stopped.notified()).await.expect("the AI must stop when no more can be written");
 }
 
-/// Small frames must not wait for a delayed acknowledgement (Nagle's algorithm): the handshake and
-/// the welcome of a session on the loopback take a few milliseconds, not the ~40 ms a stalled
-/// small write costs. The Go bridge gets this from its HTTP server; here it is set on the listener.
+/// Small frames must not wait for a delayed acknowledgement (Nagle's algorithm): the bridge
+/// sends the handshake's second message and then the welcome, two small frames back to back,
+/// and the welcome must follow at once, not after the ~40 ms a stalled small write costs. The
+/// Go bridge gets this from its HTTP server; here it is set on the listener. Only the gap
+/// between the two frames is measured, not the whole opening: how long the handshake's
+/// cryptography takes says nothing about Nagle, and on a busy machine it alone can pass 25 ms.
 #[tokio::test]
 async fn small_frames_are_not_held_back_by_nagle() {
     use spellink_bridge::server::{Deps, http};
@@ -873,20 +876,23 @@ async fn small_frames_are_not_held_back_by_nagle() {
     let app = http::router(Arc::new(deps), None, None).into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let url = format!("ws://{addr}/v1");
-    let mut times = vec![];
-    for _ in 0..7 {
-        let t = std::time::Instant::now();
+    let mut fastest = Duration::MAX;
+    for _ in 0..20 {
         let (mut ws, _) = tokio_tungstenite::connect_async_with_config(&url, None, true).await.unwrap();
         use futures_util::{SinkExt, StreamExt};
         let (init, m1) = spellink_bridge::securechan::Initiator::start(&spellink_bridge::securechan::psk("secret")).unwrap();
         ws.send(tokio_tungstenite::tungstenite::Message::Binary(m1.into())).await.unwrap();
         let _ = ws.next().await.unwrap().unwrap(); // message 2
+        let t = std::time::Instant::now();
         let _ = init;
         let _ = ws.next().await.unwrap().unwrap(); // the welcome
-        times.push(t.elapsed());
+        fastest = fastest.min(t.elapsed());
+        if fastest < Duration::from_millis(25) {
+            break;
+        }
     }
-    times.sort();
-    // the fastest of 7: a busy machine can slow some openings, but with Nagle's algorithm every
-    // opening waits 40 ms or more, so none would be quick
-    assert!(times[0] < Duration::from_millis(25), "the fastest of 7 sessions opened in {:?}: small frames are being held back", times[0]);
+    // One welcome that follows at once is enough. A busy machine can delay some, so allow more
+    // attempts; the 25 ms line itself stays, because with Nagle's algorithm the welcome waits
+    // 40 ms or more behind message 2 every time and would never come in under it.
+    assert!(fastest < Duration::from_millis(25), "the quickest welcome followed message 2 after {fastest:?}: small frames are being held back");
 }

@@ -14,12 +14,8 @@ import {forgetThisNote} from '../forget';
 import {MuseDelivery} from '../museDelivery';
 import {acquireMuseGate, releaseMuseGate} from '../museGate';
 import {
-  grantNote,
   parsePermittedNotes,
-  permittedNotesMessage,
-  revokeNote,
 } from '../musePermission';
-import {listNotes, noteLabel} from '../noteList';
 import {closeView, ensurePermissions, noteContext} from '../sdk';
 import {show} from '../session';
 import {Button, Section, styles, Switch} from './common';
@@ -47,36 +43,9 @@ export function SettingsScreen() {
    * every change. The plugin cannot persist this on the device, so the
    * bridge is the list's home. */
   const [permitted, setPermitted] = useState<string[]>([]);
-  /** Whether the connected bridge offers Muse-initiated writes at all,
-   * as its welcome said. An older bridge does not say so, and would drop
-   * the connection on the `musePermissions` frame the toggle sends, so
-   * the toggle stays disabled (with a notice) until a bridge that
-   * supports Muse writes is connected. */
-  const [museSupported, setMuseSupported] = useState(false);
   /** The note that is open now (its file path is the note id the bridge
    * uses); null when the settings were opened from the plugin list. */
   const [currentNote, setCurrentNote] = useState<string | null>(null);
-  /** Every note on the device, for the permission list below; null while
-   * the list is still being read. Permission is picked from this list, so
-   * the settings do not have to be opened from inside a note. */
-  const [notes, setNotes] = useState<string[] | null>(null);
-  useEffect(() => {
-    let live = true;
-    listNotes()
-      .then(found => {
-        if (live) {
-          setNotes(found);
-        }
-      })
-      .catch(() => {
-        if (live) {
-          setNotes([]);
-        }
-      });
-    return () => {
-      live = false;
-    };
-  }, []);
   /** What the delivery callbacks read: the state above, as it is now (the
    * connection's handlers are set once, when it is made). */
   const permittedRef = useRef<string[]>([]);
@@ -143,7 +112,6 @@ export function SettingsScreen() {
       };
       c.onClose = () => delivery?.stop();
       setConn(c);
-      setMuseSupported(c.museSupported);
       setDestination(c.provider);
       setBridgeVersion(c.bridgeVersion);
       setSettings(c.settings);
@@ -194,32 +162,6 @@ export function SettingsScreen() {
     [change, settings],
   );
 
-  /** A Muse permission toggle (ADR 0025, table 2, P1): grants or revokes
-   * one note from the list below, and sends the whole permitted list to
-   * the bridge, which saves it. MCP cannot change permission. */
-  const toggleMusePermission = useCallback(
-    (note: string, granted: boolean) => {
-      if (!conn || !conn.museSupported) {
-        return; // an older bridge would drop the connection on this frame
-      }
-      const next = granted
-        ? grantNote(permitted, note)
-        : revokeNote(permitted, note);
-      const msg = permittedNotesMessage(next);
-      if (!msg) {
-        return; // the list is not one the bridge would accept: leave it alone
-      }
-      setPermitted(next);
-      conn.send(msg);
-      if (granted && note === currentNote) {
-        // The open note just became permitted: tell the bridge this
-        // connection can take a delivery for it (W5), so a queued write
-        // need not wait for the next connection.
-        conn.send({type: 'museReady', note});
-      }
-    },
-    [conn, currentNote, permitted],
-  );
 
   const older = olderSide(PLUGIN_VERSION, bridgeVersion);
   const versionNote = older

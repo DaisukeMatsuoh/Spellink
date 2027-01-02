@@ -42,7 +42,6 @@ export function ReceiveScreen() {
     let delivery: MuseDelivery | null = null;
     let timer: ReturnType<typeof setInterval> | null = null;
     let inFlight = false;
-    let openNote: string | null = null;
     let asker: MuseReadyAsker | null = null;
     const ready = () => {
       // Every permitted note, not only the open one: a write into a
@@ -118,7 +117,6 @@ export function ReceiveScreen() {
       }
       try {
         const ctx = await noteContext();
-        openNote = ctx.filePath;
         setNote(ctx.filePath);
       } catch {
         setStatus(t('museReceiveNoNote'));

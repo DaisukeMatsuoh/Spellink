@@ -7,7 +7,7 @@ use super::{Deps, LogFn};
 use crate::devices::registry::{Conn, DENY_UNKNOWN_DEVICE};
 use crate::history::Turn;
 use crate::layout::{Composer, Layout, capacity};
-use crate::protocol::{self, ClientMessage, ErrorFrame, HistoryCleared, PairDenied, PairGrant, SettingsReply, Status, Welcome};
+use crate::protocol::{self, ClientMessage, ErrorFrame, HistoryCleared, PairDenied, PairGrant, ProbeAck, SettingsReply, Status, Welcome};
 use crate::provider::{self, AskError, Request, Sink};
 use crate::securechan::{self, Channel};
 use futures_util::StreamExt;
@@ -368,7 +368,17 @@ impl Session {
                     });
                     self.send(&HistoryCleared { kind: "historyCleared", notes: n });
                 }
+                "prepare" => self.prepare(&m),
                 "report" => (self.deps.report)(&self.peer, m.data.as_ref()),
+                "probe" => {
+                    // A speed measurement (docs/spec/interfaces.md): nothing is stored or run.
+                    if m.id.is_empty() || m.id.chars().count() > 64 {
+                        self.fail("bad_request", "probe needs an id");
+                        return;
+                    }
+                    let bytes = m.data.as_ref().map_or(0, |d| d.to_string().len());
+                    self.send(&ProbeAck { kind: "probeAck", id: m.id, bytes });
+                }
                 "setSettings" => {
                     let Some(settings) = m.settings else {
                         self.fail("bad_request", "settings missing");
@@ -484,8 +494,9 @@ impl Session {
         r.fire(RunEvent::DeviceResumes, Arg::Resume { session: self.clone(), next });
     }
 
-    async fn answer(self: &Arc<Self>, r: &Arc<Run>, id: &str, q: &str, lang: &str, note: &str, mut layout: Layout) {
-        let started = Instant::now();
+    /// The layout an answer is composed with: the plugin's, with the owner's settings applied. The
+    /// length the AI is asked for comes from it, so `prepare` and `answer` must both use this.
+    fn composed_layout(&self, mut layout: Layout) -> Layout {
         let st = (self.deps.settings)();
         if st.line_tilt {
             // Positive degrees rise to the right, i.e. y decreases as x grows.
@@ -493,6 +504,26 @@ impl Session {
         }
         layout.spacing_full = st.full_width_spacing as f64 / 100.0;
         layout.spacing_half = st.half_width_spacing as f64 / 100.0;
+        layout
+    }
+
+    /// `prepare`: a question is about to come (the plugin is still reading the handwriting). Lets
+    /// the AI start what it can (docs/spec/ai-warm.md). Advisory: it is never answered, and one
+    /// that is not valid is only noted.
+    fn prepare(self: &Arc<Self>, m: &ClientMessage) {
+        let Some(layout) = m.layout.clone().filter(valid_layout) else {
+            self.log("prepare ignored: no valid layout");
+            return;
+        };
+        let lang = if m.lang == "en" { "en" } else { "ja" };
+        let system = provider::system_prompt(lang, budget(&self.composed_layout(layout)));
+        let (provider, log) = (self.deps.provider.clone(), self.deps.log.clone());
+        tokio::spawn(async move { provider.prepare(system, lang.to_string(), log).await });
+    }
+
+    async fn answer(self: &Arc<Self>, r: &Arc<Run>, id: &str, q: &str, lang: &str, note: &str, layout: Layout) {
+        let started = Instant::now();
+        let layout = self.composed_layout(layout);
         let Some(font) = self.deps.font.clone() else {
             r.fire(RunEvent::AiFails, Arg::Fail { code: "provider_failed".into(), message: "no handwriting data".into() });
             return;
@@ -572,7 +603,18 @@ impl Session {
         let result = self
             .deps
             .provider
-            .ask(Request { system: provider::system_prompt(lang, budget), earlier, question: q.to_string(), lang: lang.to_string() }, Sink { text: Arc::new(on_text), activity: Arc::new(on_activity) }, r.cancel.clone())
+            .ask(
+                Request { system: provider::system_prompt(lang, budget), earlier, question: q.to_string(), lang: lang.to_string() },
+                Sink {
+                    text: Arc::new(on_text),
+                    activity: Arc::new(on_activity),
+                    tool: Arc::new({
+                        let (log, id) = (self.deps.log.clone(), id.to_string());
+                        move |l: &str| log(&format!("ask {id} {l}"))
+                    }),
+                },
+                r.cancel.clone(),
+            )
             .await;
         timers.stop_all();
 

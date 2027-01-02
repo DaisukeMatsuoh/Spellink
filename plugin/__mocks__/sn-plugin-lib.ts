@@ -35,6 +35,7 @@ export class Element {
   pageNum = 0;
   thickness = 0;
   userData = '';
+  layerNum = 0;
   stroke: {
     penType: number;
     penColor: number;
@@ -80,6 +81,25 @@ export const fakeNote = {
   ignoreNextDelete: false,
   /** Simulate a device that does not keep Element.userData. */
   dropUserData: false,
+  /** The most layers a page may have (the real limit is not known yet). */
+  maxLayers: 5,
+  /** 0 = standard note, 1 = recognition note (no layers). */
+  noteType: 0,
+  /** The page's layers (getLayers/insertLayer/deleteLayers). */
+  layers: [
+    {layerId: 0, name: 'Main Layer', isCurrentLayer: true, isVisible: true},
+    {
+      layerId: -1,
+      name: 'Background Layer',
+      isCurrentLayer: false,
+      isVisible: true,
+    },
+  ] as {
+    layerId: number;
+    name: string;
+    isCurrentLayer: boolean;
+    isVisible: boolean;
+  }[],
   /** Pages in the note (the file's page count). */
   totalPages: 1,
   /** APIs that answer `success: true` with `result: false` — the SDK's way of saying "refused". */
@@ -108,6 +128,17 @@ export const fakeNote = {
     this.refuse = new Set();
     this.silentInsertPage = false;
     this.dropUserData = false;
+    this.noteType = 0;
+    this.maxLayers = 5;
+    this.layers = [
+      {layerId: 0, name: 'Main Layer', isCurrentLayer: true, isVisible: true},
+      {
+        layerId: -1,
+        name: 'Background Layer',
+        isCurrentLayer: false,
+        isVisible: true,
+      },
+    ];
     nextUuid = 1;
   },
   /** Adds a stroke the way the user's pen would: into the cache, not yet saved. */
@@ -140,6 +171,13 @@ export const fakeNote = {
 const ok = <T>(result: T) => ({success: true, result});
 
 export const PluginCommAPI = {
+  async lassoElements(rect: unknown) {
+    fakeEvents.lassoRects.push(rect);
+    return ok(true);
+  },
+  async getNoteSystemTemplates() {
+    return [{name: 'style_white', vUri: 'file:///white.png'}];
+  },
   async createElement(type: number) {
     const e = new Element();
     e.type = type;
@@ -152,7 +190,11 @@ export const PluginCommAPI = {
     };
     return ok(e);
   },
-  async insertPageElements(elements: Element[], page: number) {
+  async insertPageElements(
+    elements: Element[],
+    page: number,
+    layer?: number | null,
+  ) {
     if (fakeNote.currentFile !== '/note.note') {
       fakeNote.strayWrites += elements.length; // would have corrupted another document
       return {
@@ -163,12 +205,26 @@ export const PluginCommAPI = {
     if (fakeNote.refuse.has('insertPageElements')) {
       return ok(false);
     }
+    if (
+      layer != null &&
+      !fakeNote.layers.some(l => l.layerId === layer && layer >= 0)
+    ) {
+      // the SDK takes layer numbers of 0 and up, and only ones the page has
+      return {
+        success: false,
+        error: {
+          code: 808,
+          message: 'Layer does not exist. Cannot call the API!',
+        },
+      };
+    }
     const list = fakeNote.pages.get(page) ?? [];
     for (const e of elements) {
       if (fakeNote.dropUserData) {
         e.userData = '';
       }
       e.numInPage = list.length + 1;
+      e.layerNum = layer ?? 0;
       list.push(e);
     }
     fakeNote.pages.set(page, list);
@@ -263,6 +319,68 @@ export const PluginFileAPI = {
   async getPageSize() {
     return ok({width: 1404, height: 1872});
   },
+  async getNoteType() {
+    return ok(fakeNote.noteType);
+  },
+  async getLayers() {
+    return ok([...fakeNote.layers]);
+  },
+  async insertLayer(
+    _p: string,
+    _page: number,
+    layer: {layerId: number; name: string},
+  ) {
+    if (fakeNote.layers.length >= fakeNote.maxLayers) {
+      return {success: false, error: {code: 809, message: 'Too many layers'}};
+    }
+    fakeNote.layers.unshift({
+      layerId: layer.layerId,
+      name: layer.name,
+      isCurrentLayer: false,
+      isVisible: true,
+    });
+    return ok(true);
+  },
+  async modifyLayers(
+    _p: string,
+    _page: number,
+    layers: {
+      layerId: number;
+      name: string;
+      isCurrentLayer: boolean;
+      isVisible: boolean;
+    }[],
+  ) {
+    for (const m of layers) {
+      const l = fakeNote.layers.find(x => x.layerId === m.layerId);
+      if (!l) {
+        continue; // the SDK ignores layers that do not exist
+      }
+      l.name = m.name;
+      l.isVisible = m.isVisible;
+      if (m.isCurrentLayer) {
+        fakeNote.layers.forEach(x => (x.isCurrentLayer = x === l));
+      }
+    }
+    return ok(true);
+  },
+  async sortLayers(_p: string, _page: number, ids: number[]) {
+    fakeNote.layers = ids
+      .map(i => fakeNote.layers.find(l => l.layerId === i))
+      .filter((l): l is NonNullable<typeof l> => !!l);
+    return ok(true);
+  },
+  async clearLayerElements(_p: string, page: number, layer: number) {
+    fakeNote.pages.set(
+      page,
+      (fakeNote.pages.get(page) ?? []).filter(e => e.layerNum !== layer),
+    );
+    return ok(true);
+  },
+  async deleteLayers(_p: string, _page: number, ids: number[]) {
+    fakeNote.layers = fakeNote.layers.filter(l => !ids.includes(l.layerId));
+    return ok(true);
+  },
   async getNotePageTemplate() {
     return ok({name: 'style_blank', md5: '0'});
   },
@@ -296,7 +414,38 @@ export const NativeUIUtils = {
   },
 };
 
+/** Listeners the plugin registered for host events (pen up, touch), and the ones it removed. */
+export const fakeEvents = {
+  listeners: new Map<string, {onMsg(msg: unknown): void}>(),
+  removed: [] as string[],
+  /** What lassoElements was asked to select. */
+  lassoRects: [] as unknown[],
+};
+export const EventType = {
+  PEN_UP: 'event_pen_up',
+  MOTION_EVENT: 'motion_event',
+};
+const listen = (event: string, l: {onMsg(msg: unknown): void}) => {
+  fakeEvents.listeners.set(event, l);
+  return {
+    remove() {
+      fakeEvents.listeners.delete(event);
+      fakeEvents.removed.push(event);
+    },
+  };
+};
+
 export const PluginManager = {
+  registerEventListener(
+    event: string,
+    _order: number,
+    l: {onMsg(msg: unknown): void},
+  ) {
+    return listen(event, l);
+  },
+  registerMotionListener(_order: number, l: {onMsg(msg: unknown): void}) {
+    return listen(EventType.MOTION_EVENT, l);
+  },
   async showPluginView() {
     fakeNote.panelsOpened++;
     return true;

@@ -59,8 +59,7 @@ use tokio_util::sync::CancellationToken;
 /// overridable per run. That is UNVERIFIED. The bridge must not silently pick a value
 /// here: the owner checks the default on their own machine and turns it off if they do
 /// not want diary text used for training, before this provider is used for a real note.
-pub const CONTRIBUTOR_MODE_NOTE: &str =
-    "Contributor mode is not set by the bridge; check its default on this machine before sending diary text.";
+pub const CONTRIBUTOR_MODE_NOTE: &str = "Contributor mode is not set by the bridge; check its default on this machine before sending diary text.";
 
 /// The longest line of CLI output the bridge accepts.
 const MAX_LINE: usize = 4 * 1024 * 1024;
@@ -136,15 +135,12 @@ fn blocks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Block>, D::Error
 /// 3. Message blocks: `{"type":"message","content":[{"type":"text","text":"..."}]}` (also
 ///    under `message.content`, and `{"type":"assistant",...}` with the same content)
 /// 4. `run.usage` and any other event kind: no text (returns `None`).
+///
 /// Anything else is ignored, as with the Claude Code provider. When the real shape is
 /// known, keep only that shape.
 pub fn extract_text(line: &str) -> Option<String> {
     let ev: Event = serde_json::from_str(line).ok()?;
-    if ev.kind == "stream_event"
-        && ev.event.kind == "content_block_delta"
-        && ev.event.delta.kind == "text_delta"
-        && !ev.event.delta.text.is_empty()
-    {
+    if ev.kind == "stream_event" && ev.event.kind == "content_block_delta" && ev.event.delta.kind == "text_delta" && !ev.event.delta.text.is_empty() {
         return Some(ev.event.delta.text);
     }
     if ev.kind == "text" && !ev.text.is_empty() {
@@ -605,10 +601,7 @@ mod tests {
     async fn the_system_prompt_carries_the_environment_only_when_asked() {
         let d = tempfile::tempdir().unwrap();
         let out = d.path().join("args.txt");
-        let exe = script(
-            &d.path().join("muse"),
-            &format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > {}\nprintf '%s\\n' '{{\"type\":\"result\",\"is_error\":false}}'\n", out.display()),
-        );
+        let exe = script(&d.path().join("muse"), &format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > {}\nprintf '%s\\n' '{{\"type\":\"result\",\"is_error\":false}}'\n", out.display()));
         let r = Runner::new(&exe, "").unwrap().with_ai(true, "私は大輔。敬語は不要。".into());
         ask_script(&r, req(), Sink::silent(), CancellationToken::new()).await.unwrap();
         let got = std::fs::read_to_string(out).unwrap();

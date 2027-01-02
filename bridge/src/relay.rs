@@ -37,9 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::relmcp::{
-    BRIDGE_WAIT, MCP_PATH, MCP_RATE_LIMIT_PER_MIN, McpGateway, build_mcp_frame, log_line, new_call_id, parse_mcp_result, valid_mcp_token_hash,
-};
+use crate::relmcp::{BRIDGE_WAIT, MCP_PATH, MCP_RATE_LIMIT_PER_MIN, McpGateway, build_mcp_frame, log_line, new_call_id, parse_mcp_result, valid_mcp_token_hash};
 use crate::relmcp::{BridgeCall, BridgeError};
 use crate::stats::Stats;
 
@@ -211,7 +209,12 @@ enum Ctrl {
     Session { frame: String, written: oneshot::Sender<bool> },
     /// One MCP tool call for the bridge; the answer says whether the frame was written.
     /// The bridge's `mcp_result` is correlated by `call_id` (see `Inner::mcp_pending`).
-    McpCall { frame: String, call_id: String, written: oneshot::Sender<bool> },
+    McpCall {
+        frame: String,
+        #[allow(dead_code)]
+        call_id: String,
+        written: oneshot::Sender<bool>,
+    },
     /// Another control connection took the room.
     Replaced,
 }
@@ -932,12 +935,7 @@ mod tests {
     async fn a_tools_call_with_no_bridge_online_fails_as_bridge_offline() {
         let relay = test_relay();
         relay.register_mcp_token_hash(&mcp_token_hash("mcp-token"), &room_id("bridge-token"));
-        let (_, body) = post_mcp(
-            &relay,
-            Some("mcp-token"),
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_permitted_notes","arguments":{}}}"#,
-        )
-        .await;
+        let (_, body) = post_mcp(&relay, Some("mcp-token"), r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_permitted_notes","arguments":{}}}"#).await;
         assert_eq!(body["error"]["code"], crate::relmcp::rpc_code::BRIDGE_OFFLINE);
         assert_eq!(body["error"]["message"], "bridge_offline");
     }

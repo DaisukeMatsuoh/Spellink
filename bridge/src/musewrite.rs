@@ -79,11 +79,7 @@ fn unix_secs(t: SystemTime) -> i64 {
 }
 
 fn time_from_unix(secs: i64) -> SystemTime {
-    if secs <= 0 {
-        UNIX_EPOCH
-    } else {
-        UNIX_EPOCH + Duration::from_secs(secs as u64)
-    }
+    if secs <= 0 { UNIX_EPOCH } else { UNIX_EPOCH + Duration::from_secs(secs as u64) }
 }
 
 /// A note id, and a write id, are 1–128 characters with no control characters.
@@ -677,7 +673,12 @@ impl RestoreReport {
     pub fn summary(&self) -> String {
         format!(
             "muse writes: restored {} write(s) and {} permission(s) (kill switch {}); {} queued write(s) expired, {} terminal write(s) dropped, {} record(s) skipped",
-            self.loaded_writes, self.loaded_permissions, if self.kill_switch { "on" } else { "off" }, self.expired_queued, self.dropped_terminal, self.skipped
+            self.loaded_writes,
+            self.loaded_permissions,
+            if self.kill_switch { "on" } else { "off" },
+            self.expired_queued,
+            self.dropped_terminal,
+            self.skipped
         )
     }
 }
@@ -720,8 +721,17 @@ impl std::fmt::Debug for MuseWriteService {
 
 impl MuseWriteService {
     pub fn new(history: Arc<dyn NoteHistory>) -> Self {
-        MuseWriteService { writes: HashMap::new(), queues: HashMap::new(), terminal_order: VecDeque::new(), permissions: PermissionTable::new(),
-            note_texts: HashMap::new(), history, store_path: None, last_save_error: None, save_log_pending: None }
+        MuseWriteService {
+            writes: HashMap::new(),
+            queues: HashMap::new(),
+            terminal_order: VecDeque::new(),
+            permissions: PermissionTable::new(),
+            note_texts: HashMap::new(),
+            history,
+            store_path: None,
+            last_save_error: None,
+            save_log_pending: None,
+        }
     }
 
     /// Wires the on-disk snapshot up (called once, by `app::serve`, after
@@ -781,12 +791,7 @@ impl MuseWriteService {
     /// The current state as a snapshot. Terminal writes beyond the 16-item
     /// cap are not written (they would be swept on load anyway).
     pub fn snapshot(&self) -> MuseWriteSnapshot {
-        let permissions = self
-            .permissions
-            .notes
-            .iter()
-            .map(|(id, p)| PermissionEntry { note_id: id.clone(), state: p.state.as_str().to_string(), pending_grant: p.pending_grant })
-            .collect::<Vec<_>>();
+        let permissions = self.permissions.notes.iter().map(|(id, p)| PermissionEntry { note_id: id.clone(), state: p.state.as_str().to_string(), pending_grant: p.pending_grant }).collect::<Vec<_>>();
         let mut writes: Vec<WriteEntry> = self
             .writes
             .iter()
@@ -831,8 +836,7 @@ impl MuseWriteService {
         let queue_cutoff = now_unix - (QUEUE_RETENTION_DAYS as i64) * 24 * 3600;
         let terminal_cutoff = now_unix - (TERMINAL_RETENTION_HOURS as i64) * 3600;
         let mut service = MuseWriteService::new(history);
-        let mut report = RestoreReport::default();
-        report.kill_switch = snapshot.kill_switch;
+        let mut report = RestoreReport { kill_switch: snapshot.kill_switch, ..Default::default() };
 
         // Permissions first: the queue's writes are only useful for notes the
         // bridge still knows about, and the kill switch shapes their states.
@@ -939,7 +943,16 @@ impl MuseWriteService {
             }
             service.writes.insert(
                 entry.write_id.clone(),
-                WriteRecord { note_id: entry.note_id.clone(), text: entry.text.clone(), state, attempts: entry.attempts, delivered_chars: entry.delivered_chars, reason, queued_at: time_from_unix(entry.queued_at), terminal_since },
+                WriteRecord {
+                    note_id: entry.note_id.clone(),
+                    text: entry.text.clone(),
+                    state,
+                    attempts: entry.attempts,
+                    delivered_chars: entry.delivered_chars,
+                    reason,
+                    queued_at: time_from_unix(entry.queued_at),
+                    terminal_since,
+                },
             );
             report.loaded_writes += 1;
         }
@@ -957,12 +970,7 @@ impl MuseWriteService {
         // Rebuild the per-note FIFO queues from the snapshot's order, then
         // append any queued write the snapshot's queue list missed, oldest
         // first, so no queued write is stranded without a queue.
-        let mut queued: Vec<(i64, String, String)> = service
-            .writes
-            .iter()
-            .filter(|(_, r)| r.state == WriteState::Queued)
-            .map(|(id, r)| (unix_secs(r.queued_at), id.clone(), r.note_id.clone()))
-            .collect();
+        let mut queued: Vec<(i64, String, String)> = service.writes.iter().filter(|(_, r)| r.state == WriteState::Queued).map(|(id, r)| (unix_secs(r.queued_at), id.clone(), r.note_id.clone())).collect();
         queued.sort();
         let mut in_queue: HashSet<String> = HashSet::new();
         for (note, ids) in &snapshot.queues {
@@ -1206,10 +1214,7 @@ impl MuseWriteService {
     /// permitted notes are kept, capped like a read.
     pub fn set_note_text(&mut self, note_id: &str, text: String) {
         if valid_id(note_id) && self.permissions.allows_write(note_id) {
-            self.note_texts.insert(
-                note_id.to_string(),
-                text.chars().take(64_000).collect(),
-            );
+            self.note_texts.insert(note_id.to_string(), text.chars().take(64_000).collect());
         }
     }
 
@@ -1261,9 +1266,7 @@ impl MuseWriteService {
         // (ack lost) is written, not delivered again with empty text.
         loop {
             let head = self.next_queued(note_id)?;
-            let done = self.writes.get(&head).is_some_and(|r| {
-                r.delivered_chars >= r.text.chars().count()
-            });
+            let done = self.writes.get(&head).is_some_and(|r| r.delivered_chars >= r.text.chars().count());
             if !done {
                 break;
             }
@@ -1339,10 +1342,7 @@ impl MuseWriteService {
         // write is done even though the ack never arrived (the session
         // ended first). Requeueing it would block the note's queue
         // behind a write that is already written.
-        let done = self.writes.get(write_id).is_some_and(|r| {
-            r.state == WriteState::Delivering
-                && r.delivered_chars >= r.text.chars().count()
-        });
+        let done = self.writes.get(write_id).is_some_and(|r| r.state == WriteState::Delivering && r.delivered_chars >= r.text.chars().count());
         if done {
             return self.event(write_id, WriteEvent::Written);
         }
@@ -1367,12 +1367,7 @@ impl MuseWriteService {
 
     fn expire_queued_inner(&mut self, older_than: Duration) -> Vec<String> {
         let now = SystemTime::now();
-        let expired: Vec<String> = self
-            .writes
-            .iter()
-            .filter(|(_, r)| r.state == WriteState::Queued && now.duration_since(r.queued_at).unwrap_or(Duration::ZERO) >= older_than)
-            .map(|(id, _)| id.clone())
-            .collect();
+        let expired: Vec<String> = self.writes.iter().filter(|(_, r)| r.state == WriteState::Queued && now.duration_since(r.queued_at).unwrap_or(Duration::ZERO) >= older_than).map(|(id, _)| id.clone()).collect();
         for id in &expired {
             let _ = self.event(id, WriteEvent::Expire);
             if let Some(r) = self.writes.get_mut(id) {
@@ -1394,12 +1389,12 @@ impl MuseWriteService {
         let mut forget: Vec<String> = Vec::new();
         for id in &self.terminal_order {
             let Some(r) = self.writes.get(id) else { continue };
-            if r.state.is_terminal() && r.terminal_since.map_or(false, |t| now.duration_since(t).unwrap_or(Duration::ZERO) >= max_age) {
+            if r.state.is_terminal() && r.terminal_since.is_some_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) >= max_age) {
                 forget.push(id.clone());
             }
         }
         // Beyond the count: oldest terminal writes first.
-        let terminal: Vec<String> = self.terminal_order.iter().filter(|id| self.writes.get(*id).map_or(false, |r| r.state.is_terminal())).cloned().collect();
+        let terminal: Vec<String> = self.terminal_order.iter().filter(|id| self.writes.get(*id).is_some_and(|r| r.state.is_terminal())).cloned().collect();
         if terminal.len() > max_count {
             for id in terminal.iter().take(terminal.len() - max_count) {
                 if !forget.contains(id) {
@@ -1418,12 +1413,7 @@ impl MuseWriteService {
     /// behind the table's back.
     pub fn note_deleted(&mut self, note_id: &str) {
         self.permissions.note_deleted(note_id);
-        let ids: Vec<String> = self
-            .writes
-            .iter()
-            .filter(|(_, r)| r.note_id == note_id && matches!(r.state, WriteState::Queued | WriteState::Delivering | WriteState::Checking))
-            .map(|(id, _)| id.clone())
-            .collect();
+        let ids: Vec<String> = self.writes.iter().filter(|(_, r)| r.note_id == note_id && matches!(r.state, WriteState::Queued | WriteState::Delivering | WriteState::Checking)).map(|(id, _)| id.clone()).collect();
         for id in ids {
             let _ = self.event_inner(&id, WriteEvent::NoteDeleted);
             if let Some(r) = self.writes.get_mut(&id) {
@@ -1461,8 +1451,7 @@ mod tests {
 
     // -- table 1: every cell, against muse-write.md -------------------------
 
-    const ALL_WRITE_STATES: [WriteState; 7] =
-        [WriteState::NoWrite, WriteState::Checking, WriteState::Queued, WriteState::Delivering, WriteState::Written, WriteState::Failed, WriteState::Cancelled];
+    const ALL_WRITE_STATES: [WriteState; 7] = [WriteState::NoWrite, WriteState::Checking, WriteState::Queued, WriteState::Delivering, WriteState::Written, WriteState::Failed, WriteState::Cancelled];
     const ALL_WRITE_EVENTS: [WriteEvent; 14] = [
         WriteEvent::MuseCall,
         WriteEvent::MuseCallRepeats,

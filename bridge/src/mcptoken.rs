@@ -121,10 +121,7 @@ pub fn mcp_admin(service: McpService, store: TokenStore, initial_token: Option<S
             };
             let (kill_switch, notes) = {
                 let svc = service.lock().unwrap();
-                (
-                    svc.kill_switch(),
-                    svc.permission_list().into_iter().map(|(note_id, state)| McpNoteJson { note_id, state: state.as_str().to_string() }).collect(),
-                )
+                (svc.kill_switch(), svc.permission_list().into_iter().map(|(note_id, state)| McpNoteJson { note_id, state: state.as_str().to_string() }).collect())
             };
             McpStatusJson { has_token, token_fingerprint, kill_switch, notes }
         })

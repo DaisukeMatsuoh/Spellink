@@ -157,13 +157,13 @@ async fn muse_write_ack_moves_a_delivering_write() {
     svc.lock().unwrap().append_note("w1", "diary", "hello");
     assert!(svc.lock().unwrap().plugin_ready("diary").is_some(), "the head write starts delivery");
     c.send(json!({"type": "museWriteAck", "id": "w1", "ok": true, "reason": ""})).await;
-    eventually(&svc, "w1 written", |s| s.get_write_status("w1").map_or(false, |st| st.state_str() == "written")).await;
+    eventually(&svc, "w1 written", |s| s.get_write_status("w1").is_some_and(|st| st.state_str() == "written")).await;
     // w2: delivered, then the plugin says it failed: with attempts left it
     // goes back to the queue (W10), not straight to failed.
     svc.lock().unwrap().append_note("w2", "diary", "again");
     assert!(svc.lock().unwrap().plugin_ready("diary").is_some());
     c.send(json!({"type": "museWriteAck", "id": "w2", "ok": false, "reason": "not_implemented"})).await;
-    eventually(&svc, "w2 queued again", |s| s.get_write_status("w2").map_or(false, |st| st.state_str() == "queued")).await;
+    eventually(&svc, "w2 queued again", |s| s.get_write_status("w2").is_some_and(|st| st.state_str() == "queued")).await;
     // An ack for a write nobody knows is ignored (a late result, I1), and
     // the connection stays up: a sync after it still applies.
     c.send(json!({"type": "museWriteAck", "id": "nope", "ok": true, "reason": ""})).await;
@@ -207,11 +207,7 @@ async fn muse_ready_starts_a_delivery_for_a_permitted_note() {
     assert_eq!(w["id"], "w1", "{w}");
     assert_eq!(w["note"], "diary", "{w}");
     assert_eq!(w["text"], "ああ", "{w}");
-    assert_eq!(
-        svc.lock().unwrap().get_write_status("w1").map(|s| s.state_str().to_string()),
-        Some("delivering".to_string()),
-        "W5: the write is Delivering once the frame is sent"
-    );
+    assert_eq!(svc.lock().unwrap().get_write_status("w1").map(|s| s.state_str().to_string()), Some("delivering".to_string()), "W5: the write is Delivering once the frame is sent");
 }
 
 #[tokio::test]
@@ -232,10 +228,7 @@ async fn muse_write_layout_is_composed_into_line_and_done_frames() {
     assert_eq!(line["seq"], 0, "line frames count from 0: {line}");
     assert_eq!(line["page"], 0, "{line}");
     assert_eq!(line["text"], "ああ", "{line}");
-    assert!(
-        line["strokes"].as_array().map_or(false, |s| !s.is_empty()),
-        "the line carries strokes composed from the test font: {line}"
-    );
+    assert!(line["strokes"].as_array().is_some_and(|s| !s.is_empty()), "the line carries strokes composed from the test font: {line}");
     let done = c.recv().await.expect("done frame");
     assert_eq!(done["type"], "done", "{done}");
     assert_eq!(done["id"], "w1", "{done}");
@@ -246,10 +239,7 @@ async fn muse_write_layout_is_composed_into_line_and_done_frames() {
     assert_eq!(done["pages"], 1, "{done}");
     // The plugin acks the delivery: W9, Written.
     c.send(json!({"type": "museWriteAck", "id": "w1", "ok": true, "reason": ""})).await;
-    eventually(&svc, "w1 written", |s| {
-        s.get_write_status("w1").map_or(false, |st| st.state_str() == "written")
-    })
-    .await;
+    eventually(&svc, "w1 written", |s| s.get_write_status("w1").is_some_and(|st| st.state_str() == "written")).await;
 }
 
 #[tokio::test]
@@ -264,10 +254,7 @@ async fn muse_write_ack_ok_false_requeues_the_write() {
     .await;
     let (mut c, _w) = start_delivery(&url, "diary").await;
     c.send(json!({"type": "museWriteAck", "id": "w2", "ok": false, "reason": "write_failed"})).await;
-    eventually(&svc, "w2 queued again", |s| {
-        s.get_write_status("w2").map_or(false, |st| st.state_str() == "queued")
-    })
-    .await;
+    eventually(&svc, "w2 queued again", |s| s.get_write_status("w2").is_some_and(|st| st.state_str() == "queued")).await;
     // And the re-queued write can be delivered again (W10: attempts remain).
     c.send(json!({"type": "museReady", "note": "diary"})).await;
     let w = c.recv().await.expect("museWrite frame again");
@@ -286,11 +273,7 @@ async fn muse_ready_for_an_unpermitted_note_sends_nothing() {
     .await;
     let mut c = Client::dial(&url).await;
     c.send(json!({"type": "museReady", "note": "other"})).await;
-    assert_eq!(
-        c.recv_within(Duration::from_millis(300)).await,
-        None,
-        "an unpermitted note gets no museWrite frame"
-    );
+    assert_eq!(c.recv_within(Duration::from_millis(300)).await, None, "an unpermitted note gets no museWrite frame");
     // Nothing queued for the permitted note either: still nothing.
     let mut c2 = Client::dial(&url).await;
     c2.send(json!({"type": "museReady", "note": "diary"})).await;
@@ -329,21 +312,10 @@ async fn muse_write_layout_with_a_bad_layout_is_refused() {
     .await;
     // No delivery in flight, and a layout the bridge will not accept
     // (charSize below the valid range): refused either way.
-    let got = converse(
-        &url,
-        vec![
-            hello(),
-            json!({"type": "museWriteLayout", "id": "w1", "layout": {"x": 10, "y": 10, "width": 400, "pageHeight": 1000, "bottomMargin": 20, "charSize": 1}}),
-        ],
-        |m| m["type"] == "error",
-    )
-    .await;
+    let got =
+        converse(&url, vec![hello(), json!({"type": "museWriteLayout", "id": "w1", "layout": {"x": 10, "y": 10, "width": 400, "pageHeight": 1000, "bottomMargin": 20, "charSize": 1}})], |m| m["type"] == "error").await;
     assert_eq!(got.last().unwrap()["code"], "bad_request", "{got:?}");
-    assert_eq!(
-        svc.lock().unwrap().get_write_status("w1").map(|s| s.state_str().to_string()),
-        Some("queued".to_string()),
-        "a refused layout leaves the write queued"
-    );
+    assert_eq!(svc.lock().unwrap().get_write_status("w1").map(|s| s.state_str().to_string()), Some("queued".to_string()), "a refused layout leaves the write queued");
 }
 
 #[tokio::test]
@@ -376,10 +348,7 @@ async fn a_delivery_with_no_font_fails_like_an_ack_not_like_provider_failed() {
     assert_eq!(err["type"], "error", "{err}");
     assert_eq!(err["id"], "w1", "{err}");
     assert_eq!(err["code"], "no_handwriting_data", "{err}");
-    eventually(&svc, "w1 queued again (W10)", |s| {
-        s.get_write_status("w1").map_or(false, |st| st.state_str() == "queued")
-    })
-    .await;
+    eventually(&svc, "w1 queued again (W10)", |s| s.get_write_status("w1").is_some_and(|st| st.state_str() == "queued")).await;
 }
 
 #[tokio::test]
@@ -393,15 +362,9 @@ async fn a_session_ending_mid_delivery_queues_the_write_again() {
     })
     .await;
     let (c, _w) = start_delivery(&url, "diary").await;
-    assert_eq!(
-        svc.lock().unwrap().get_write_status("w1").map(|s| s.state_str().to_string()),
-        Some("delivering".to_string())
-    );
+    assert_eq!(svc.lock().unwrap().get_write_status("w1").map(|s| s.state_str().to_string()), Some("delivering".to_string()));
     drop(c); // the session ends with the write still delivering (W6)
-    eventually(&svc, "w1 queued again", |s| {
-        s.get_write_status("w1").map_or(false, |st| st.state_str() == "queued")
-    })
-    .await;
+    eventually(&svc, "w1 queued again", |s| s.get_write_status("w1").is_some_and(|st| st.state_str() == "queued")).await;
 }
 
 #[tokio::test]
@@ -435,16 +398,10 @@ async fn progress_then_disconnect_resends_only_the_remainder() {
         assert_eq!(w["text"], "abcdef", "{w}");
         // The plugin wrote "abc", reported progress, then went away.
         c.send(json!({"type": "museWriteProgress", "id": "w1", "writtenChars": 3})).await;
-        eventually(&svc, "progress recorded", |s| {
-            s.get_write_status("w1").map_or(false, |st| st.state_str() == "delivering")
-        })
-        .await;
+        eventually(&svc, "progress recorded", |s| s.get_write_status("w1").is_some_and(|st| st.state_str() == "delivering")).await;
         drop(c);
     }
-    eventually(&svc, "w1 back in the queue after disconnect", |s| {
-        s.get_write_status("w1").map_or(false, |st| st.state_str() == "queued")
-    })
-    .await;
+    eventually(&svc, "w1 back in the queue after disconnect", |s| s.get_write_status("w1").is_some_and(|st| st.state_str() == "queued")).await;
     let (_c, w) = start_delivery(&url, "diary").await;
     assert_eq!(w["text"], "def", "only the remainder is sent again: {w}");
 }

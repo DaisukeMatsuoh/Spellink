@@ -552,13 +552,7 @@ impl Session {
                         self.send(&MuseReadyResult { kind: "museReadyResult", note: m.note.clone() });
                     }
                     if let Some(frame) = ready {
-                        *self.muse_delivery.lock().unwrap() = Some(MuseDelivery {
-                            write_id: frame.write_id.clone(),
-                            text: frame.text.clone(),
-                            delivered_base: frame.delivered_chars,
-                            seq: 0,
-                            layout_done: false,
-                        });
+                        *self.muse_delivery.lock().unwrap() = Some(MuseDelivery { write_id: frame.write_id.clone(), text: frame.text.clone(), delivered_base: frame.delivered_chars, seq: 0, layout_done: false });
                         self.send(&MuseWrite { kind: "museWrite", id: frame.write_id, note: frame.note_id, text: frame.text });
                     }
                 }

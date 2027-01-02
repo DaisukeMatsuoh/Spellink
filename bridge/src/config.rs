@@ -801,7 +801,9 @@ mod tests {
     #[test]
     fn an_unknown_provider_is_refused_by_name_and_with_the_choices() {
         let (_d, s) = store();
-        for (body, ok) in [(r#"{"token":"x"}"#, true), (r#"{"token":"x","provider":{"kind":"claude-code"}}"#, true), (r#"{"token":"x","provider":{"kind":"muse-code"}}"#, true), (r#"{"token":"x","provider":{"kind":"gpt-9"}}"#, false)] {
+        for (body, ok) in
+            [(r#"{"token":"x"}"#, true), (r#"{"token":"x","provider":{"kind":"claude-code"}}"#, true), (r#"{"token":"x","provider":{"kind":"muse-code"}}"#, true), (r#"{"token":"x","provider":{"kind":"gpt-9"}}"#, false)]
+        {
             write_config(&s, body);
             match (s.load(), ok) {
                 (Ok(_), true) => {}

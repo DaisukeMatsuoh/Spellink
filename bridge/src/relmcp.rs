@@ -334,10 +334,7 @@ fn tool_schema(name: &str) -> Value {
 /// The `tools/list` result: the four tools' names, descriptions, and input
 /// schemas only.
 pub fn tools_list() -> Value {
-    let tools: Vec<Value> = TOOL_NAMES
-        .iter()
-        .map(|name| serde_json::json!({"name": name, "description": tool_description(name), "inputSchema": tool_schema(name)}))
-        .collect();
+    let tools: Vec<Value> = TOOL_NAMES.iter().map(|name| serde_json::json!({"name": name, "description": tool_description(name), "inputSchema": tool_schema(name)})).collect();
     serde_json::json!({"tools": tools})
 }
 
@@ -645,13 +642,7 @@ impl McpGateway {
             "initialize" => {
                 // The client's requested version, when it asks for one;
                 // otherwise 2025-06-18.
-                let version = body
-                    .get("params")
-                    .and_then(|p| p.get("protocolVersion"))
-                    .and_then(|v| v.as_str())
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(PROTOCOL_VERSION)
-                    .to_string();
+                let version = body.get("params").and_then(|p| p.get("protocolVersion")).and_then(|v| v.as_str()).filter(|v| !v.is_empty()).unwrap_or(PROTOCOL_VERSION).to_string();
                 Some(rpc_result(
                     &id,
                     serde_json::json!({
@@ -725,18 +716,9 @@ mod tests {
 
     // -- table 3: every cell, against muse-write.md -------------------------
 
-    const ALL_CALL_STATES: [CallState; 6] =
-        [CallState::NoCall, CallState::CheckingAuth, CallState::Forwarding, CallState::WaitingBridge, CallState::Done, CallState::Failed];
-    const ALL_CALL_EVENTS: [CallEvent; 8] = [
-        CallEvent::Call,
-        CallEvent::AuthOk,
-        CallEvent::AuthFail,
-        CallEvent::BridgeAnswers,
-        CallEvent::BridgeOffline,
-        CallEvent::BridgeTimeout,
-        CallEvent::BridgeError,
-        CallEvent::BridgeStops,
-    ];
+    const ALL_CALL_STATES: [CallState; 6] = [CallState::NoCall, CallState::CheckingAuth, CallState::Forwarding, CallState::WaitingBridge, CallState::Done, CallState::Failed];
+    const ALL_CALL_EVENTS: [CallEvent; 8] =
+        [CallEvent::Call, CallEvent::AuthOk, CallEvent::AuthFail, CallEvent::BridgeAnswers, CallEvent::BridgeOffline, CallEvent::BridgeTimeout, CallEvent::BridgeError, CallEvent::BridgeStops];
 
     /// The document's table 3, written out as (state, event) -> (state,
     /// action) — the shape the code must match, cell for cell.
@@ -1016,11 +998,7 @@ mod tests {
     #[tokio::test]
     async fn the_rate_limit_fails_without_reaching_the_bridge() {
         let bridge = FakeBridge::new(Ok(serde_json::json!({})));
-        let gw = McpGateway::new(
-            Arc::new(StdMutex::new(HashMap::new())),
-            Arc::new(Limiter::new(2, StdDuration::from_secs(60))),
-            bridge.clone(),
-        );
+        let gw = McpGateway::new(Arc::new(StdMutex::new(HashMap::new())), Arc::new(Limiter::new(2, StdDuration::from_secs(60))), bridge.clone());
         let header = auth(&gw, "good-token");
         let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
         assert!(gw.handle(&body, Some(&header)).await.unwrap().get("error").is_none());

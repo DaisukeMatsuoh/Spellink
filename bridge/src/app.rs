@@ -390,8 +390,14 @@ pub async fn serve() -> Result<(), String> {
     if let Some(rooms) = &rooms {
         sync_rooms(rooms, &registry, &deps_cell);
     }
-    let admin =
-        AdminDeps { devices: registry, token: admin_token, package: package_builder(cfg_arc.clone()), status: Some(status_func(cfg_arc.clone(), ai.name())), ai: Some(ai_admin(shared.clone(), store.clone(), &cfg_arc)), mcp: Some(mcp) };
+    let admin = AdminDeps {
+        devices: registry,
+        token: admin_token,
+        package: package_builder(cfg_arc.clone()),
+        status: Some(status_func(cfg_arc.clone(), ai.name())),
+        ai: Some(ai_admin(shared.clone(), store.clone(), &cfg_arc)),
+        mcp: Some(mcp),
+    };
     let (pages, problems) = ui::pages();
     for p in problems {
         log(&p);

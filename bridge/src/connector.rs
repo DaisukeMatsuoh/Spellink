@@ -2,8 +2,8 @@
 //! serve every plugin session it announces.
 
 use crate::musewrite::MuseWriteService;
-use crate::relmcp::{handle_mcp_control, mcp_token_frame, mcp_token_revoke_frame};
 use crate::relay::{ACCEPT_PATH, BRIDGE_PATH, CLIENT_PATH, room_id};
+use crate::relmcp::{handle_mcp_control, mcp_token_frame, mcp_token_revoke_frame};
 use crate::server::LogFn;
 use crate::server::transport::Transport;
 use futures_util::{SinkExt, StreamExt};
@@ -49,15 +49,7 @@ pub async fn connect(cancel: CancellationToken, relay_base: String, token: Strin
 /// connection, and again whenever it changes, so an issued, rotated or
 /// revoked token reaches the relay without waiting for a reconnect. The
 /// token itself never travels here — only its hash.
-pub async fn connect_with_mcp(
-    cancel: CancellationToken,
-    relay_base: String,
-    token: String,
-    serve: ServeFn,
-    log: LogFn,
-    mcp: McpService,
-    mcp_token_hash: Option<watch::Sender<Option<String>>>,
-) {
+pub async fn connect_with_mcp(cancel: CancellationToken, relay_base: String, token: String, serve: ServeFn, log: LogFn, mcp: McpService, mcp_token_hash: Option<watch::Sender<Option<String>>>) {
     connect_room_with_mcp(cancel, relay_base, room_id(&token), serve, log, Some(mcp), mcp_token_hash).await;
 }
 
@@ -67,15 +59,7 @@ pub async fn connect_room(cancel: CancellationToken, relay_base: String, room: S
 }
 
 /// Like `connect_room`, with an optional Muse-write service and MCP token hash.
-pub async fn connect_room_with_mcp(
-    cancel: CancellationToken,
-    relay_base: String,
-    room: String,
-    serve: ServeFn,
-    log: LogFn,
-    mcp: Option<McpService>,
-    mcp_token_hash: Option<watch::Sender<Option<String>>>,
-) {
+pub async fn connect_room_with_mcp(cancel: CancellationToken, relay_base: String, room: String, serve: ServeFn, log: LogFn, mcp: Option<McpService>, mcp_token_hash: Option<watch::Sender<Option<String>>>) {
     let base = relay_base.trim_end_matches('/').to_string();
     let mut backoff = Duration::from_secs(1);
     // The last hash this bridge registered with this relay, kept across

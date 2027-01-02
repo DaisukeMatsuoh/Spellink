@@ -374,7 +374,10 @@ mod tests {
     #[test]
     fn the_welcome_names_the_notes_muse_may_already_write_in() {
         let w = Welcome { kind: "welcome", bridge: "b".into(), provider: String::new(), version: "0".into(), protocol: 1, settings: Settings::default(), muse_permitted: vec!["diary".into()], muse_supported: true };
-        assert_eq!(serde_json::to_string(&w).unwrap(), r#"{"type":"welcome","bridge":"b","version":"0","protocol":1,"settings":{"showProgress":false,"lineTilt":false,"tiltDegrees":0.0,"thinkingAnimation":false,"fullWidthSpacing":0,"halfWidthSpacing":0,"avoidOverwriting":false,"busyNotice":false},"musePermitted":["diary"],"museSupported":true}"#);
+        assert_eq!(
+            serde_json::to_string(&w).unwrap(),
+            r#"{"type":"welcome","bridge":"b","version":"0","protocol":1,"settings":{"showProgress":false,"lineTilt":false,"tiltDegrees":0.0,"thinkingAnimation":false,"fullWidthSpacing":0,"halfWidthSpacing":0,"avoidOverwriting":false,"busyNotice":false},"musePermitted":["diary"],"museSupported":true}"#
+        );
         // Nothing permitted yet: `musePermitted` is omitted, but the
         // capability signal is still sent, so the plugin can tell this
         // bridge apart from an older bridge without Muse support (whose

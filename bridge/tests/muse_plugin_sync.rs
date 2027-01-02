@@ -262,7 +262,7 @@ async fn muse_write_ack_ok_false_requeues_the_write() {
 }
 
 #[tokio::test]
-async fn muse_ready_for_an_unpermitted_note_sends_nothing() {
+async fn muse_ready_for_an_unpermitted_note_gets_no_write() {
     let svc = service();
     svc.lock().unwrap().grant_note("diary");
     svc.lock().unwrap().append_note("w1", "diary", "ああ");
@@ -273,7 +273,10 @@ async fn muse_ready_for_an_unpermitted_note_sends_nothing() {
     .await;
     let mut c = Client::dial(&url).await;
     c.send(json!({"type": "museReady", "note": "other"})).await;
-    assert_eq!(c.recv_within(Duration::from_millis(300)).await, None, "an unpermitted note gets no museWrite frame");
+    // The bridge answers with museReadyResult (so the plugin can ask
+    // about the next note), but never a museWrite for this note.
+    let r = c.recv().await.expect("museReadyResult frame");
+    assert_eq!(r["type"], "museReadyResult", "{r}");
     // Nothing queued for the permitted note either: still nothing.
     let mut c2 = Client::dial(&url).await;
     c2.send(json!({"type": "museReady", "note": "diary"})).await;

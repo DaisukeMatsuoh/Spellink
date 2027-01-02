@@ -61,6 +61,11 @@ export const STRINGS = {
     level: 'level',
     connectedTo: 'Connected to {name}',
     destination: 'Asking: {name}',
+    versionLine: 'Spellink {plugin} · bridge {bridge}',
+    versionPluginOlder:
+      'This plugin is older than the bridge. Install the newest Spellink.snplg (pairing is kept).',
+    versionBridgeOlder:
+      'The bridge is older than this plugin. Update the bridge on the computer (see the install guide).',
     saved: 'Saved.',
     pairButton: 'Pair with a bridge',
     pairTitle: 'Pair with a bridge',
@@ -86,7 +91,8 @@ export const STRINGS = {
     pairDenied: 'The bridge refused: {detail}',
     pairRefused:
       'The bridge no longer accepts this device. Ask for a new file with "spellink-bridge device reissue <name>".',
-    pairProblems: '{n} saved pairing item(s) could not be used.',
+    pairProblems:
+      '{n} old pairing record(s) can no longer be used. Your current pairing is not affected. To tidy up, open the Files app, go to MyStyle/Spellink-pairing, and delete the folders whose names contain: {ids}',
     pairScanQr:
       'On the computer, run "spellink-bridge device pair" and type the 8 digits below. (With a camera: "spellink-bridge device pair --web" reads the QR code.)',
     pairOrType:
@@ -100,6 +106,34 @@ export const STRINGS = {
     diagSend: 'Send',
     diagDone: "Done. Press Send to keep this in the bridge's log.",
     back: 'Back',
+    sectionConnection: 'Connection',
+    sectionWriting: 'Writing',
+    sectionBehavior: 'Behavior',
+    sectionMuse: 'Muse writes',
+    musePermissionLabel: 'Let Muse read and write in this note',
+    musePermissionHelp:
+      'Choose the notes Muse may read and write in. The bridge remembers the list; the plugin cannot store it on the device. Muse writes only into notes you permit here.',
+    museNoteListLoading: 'Reading the notes on this device…',
+    museNoteListEmpty: 'No notes were found on this device.',
+    musePermissionNoNote:
+      'Open the settings from inside a note to change this.',
+    musePermissionUnsupported:
+      'This bridge does not support Muse writes yet, so this cannot be changed here. Update the bridge to use it.',
+    sectionData: 'Data',
+    sectionSupport: 'Support',
+    museReceiveButton: 'Muse inbox',
+    museReceiveTitle: 'Muse inbox',
+    museReceiveWaiting:
+      'Waiting for Muse writes for this note. Anything already queued will be written now.',
+    museReceiveWriting: 'Writing…',
+    museReceiveWritten: 'Written. Close this screen to see it in the note.',
+    museReceiveCount: '{n} written in this session.',
+    museReceiveNoNote: 'Open this from inside a note.',
+    museReceiveNotPermitted:
+      'This note is not permitted for Muse writes yet. Permit it in the settings note list.',
+    museReceiveHelp:
+      'Writes wait in the bridge queue until this screen is opened. Nothing arrives while no plugin screen is open.',
+    museNoteListButton: 'Choose notes',
   },
   ja: {
     askButton: 'AIに聞く',
@@ -159,6 +193,11 @@ export const STRINGS = {
     level: '水平',
     connectedTo: '{name} に接続しました',
     destination: '接続先の AI: {name}',
+    versionLine: 'Spellink {plugin} ・ ブリッジ {bridge}',
+    versionPluginOlder:
+      'このプラグインはブリッジより古い版です。最新の Spellink.snplg を入れてください(ペアリングは消えません)。',
+    versionBridgeOlder:
+      'ブリッジがこのプラグインより古い版です。パソコンのブリッジを更新してください(導入の手順を見てください)。',
     saved: '保存しました。',
     pairButton: 'ブリッジとペアリング',
     pairTitle: 'ブリッジとペアリング',
@@ -185,7 +224,8 @@ export const STRINGS = {
     pairDenied: 'ブリッジに拒否されました: {detail}',
     pairRefused:
       'ブリッジがこの端末を受け付けなくなりました。「spellink-bridge device reissue <名前>」で新しいファイルを作ってください。',
-    pairProblems: '保存されたペアリングの情報のうち {n} 件は使えませんでした。',
+    pairProblems:
+      '使えなくなった古いペアリングの記録が {n} 件あります。今のペアリングには影響しません。整理するときは、「ファイル」アプリで MyStyle/Spellink-pairing を開き、名前に次の文字を含むフォルダを削除してください: {ids}',
     pairScanQr:
       'パソコンで「spellink-bridge device pair」を実行して、下の8桁の数字を入力してください。(カメラがあれば「spellink-bridge device pair --web」でQRコードも読めます。)',
     pairOrType:
@@ -199,6 +239,33 @@ export const STRINGS = {
     diagSend: '送る',
     diagDone: '終わりました。「送る」を押すと、ブリッジの記録に残ります。',
     back: '戻る',
+    sectionConnection: 'つながり',
+    sectionWriting: '書き方',
+    sectionBehavior: '動作',
+    sectionMuse: 'Muse からの書き込み',
+    musePermissionLabel: 'このノートを Muse に読ませる・書かせる',
+    musePermissionHelp:
+      'Muse に読ませる・書かせるノートを選んでください。許可の一覧はブリッジが保存します（プラグインは端末に保存できません）。Muse からの書き込みは、ここで許可したノートだけに届きます。',
+    museNoteListLoading: '端末のノートを読み込んでいます…',
+    museNoteListEmpty: '端末にノートが見つかりませんでした。',
+    musePermissionNoNote: 'ノートの中から設定を開くと、切り替えられます。',
+    musePermissionUnsupported:
+      'このブリッジは Muse からの書き込みに対応していないため、ここでは変更できません。ブリッジを更新してください。',
+    sectionData: 'データ',
+    sectionSupport: 'サポート',
+    museReceiveButton: 'Muse 受信',
+    museReceiveTitle: 'Muse 受信',
+    museReceiveWaiting:
+      'このノートへの Muse からの書き込みを待っています。たまっている分は今書かれます。',
+    museReceiveWriting: '書いています…',
+    museReceiveWritten: '書けました。この画面を閉じるとノートで見られます。',
+    museReceiveCount: 'この画面で {n} 件書きました。',
+    museReceiveNoNote: 'ノートの中から開いてください。',
+    museReceiveNotPermitted:
+      'このノートはまだ Muse からの書き込みを許可されていません。設定のノート一覧で許可してください。',
+    museReceiveHelp:
+      '書き込みは、この画面を開くまでブリッジの待ち行列にたまります。プラグインの画面が開いていない間は何も届きません。',
+    museNoteListButton: 'ノートを選ぶ',
   },
   es: {
     askButton: 'Preguntar a la IA',
@@ -258,6 +325,11 @@ export const STRINGS = {
     level: 'horizontal',
     connectedTo: 'Conectado a {name}',
     destination: 'Preguntando a: {name}',
+    versionLine: 'Spellink {plugin} · puente {bridge}',
+    versionPluginOlder:
+      'Este plugin es más antiguo que el puente. Instala el Spellink.snplg más reciente (el emparejamiento se conserva).',
+    versionBridgeOlder:
+      'El puente es más antiguo que este plugin. Actualiza el puente en el ordenador (consulta la guía de instalación).',
     saved: 'Guardado.',
     pairButton: 'Emparejar con un puente',
     pairTitle: 'Emparejar con un puente',
@@ -285,7 +357,7 @@ export const STRINGS = {
     pairRefused:
       'El puente ya no acepta este dispositivo. Pide un archivo nuevo con "spellink-bridge device reissue <nombre>".',
     pairProblems:
-      'No se pudieron usar {n} elemento(s) de emparejamiento guardados.',
+      'Hay {n} registro(s) de emparejamiento antiguos que ya no se pueden usar. El emparejamiento actual no se ve afectado. Para limpiar, abre la app Archivos, ve a MyStyle/Spellink-pairing y borra las carpetas cuyo nombre contenga: {ids}',
     pairScanQr:
       'En el ordenador, ejecuta "spellink-bridge device pair" e introduce los 8 dígitos de abajo. (Con cámara: "spellink-bridge device pair --web" lee el código QR.)',
     pairOrType:
@@ -299,6 +371,34 @@ export const STRINGS = {
     diagSend: 'Enviar',
     diagDone: 'Listo. Pulsa Enviar para guardarlo en el registro del puente.',
     back: 'Atrás',
+    sectionConnection: 'Conexión',
+    sectionWriting: 'Escritura',
+    sectionBehavior: 'Comportamiento',
+    sectionMuse: 'Escritura de Muse',
+    musePermissionLabel: 'Permitir que Muse lea y escriba en esta nota',
+    musePermissionHelp:
+      'Elige las notas que Muse puede leer y escribir. El puente recuerda la lista; el plugin no puede guardarla en el dispositivo. Muse solo escribe en las notas que permitas aquí.',
+    museNoteListLoading: 'Leyendo las notas de este dispositivo…',
+    museNoteListEmpty: 'No se encontraron notas en este dispositivo.',
+    musePermissionNoNote:
+      'Abre los ajustes desde dentro de una nota para cambiarlo.',
+    musePermissionUnsupported:
+      'Este puente aún no admite la escritura de Muse, así que esto no se puede cambiar aquí. Actualiza el puente para usarlo.',
+    sectionData: 'Datos',
+    sectionSupport: 'Soporte',
+    museReceiveButton: 'Buzón de Muse',
+    museReceiveTitle: 'Buzón de Muse',
+    museReceiveWaiting:
+      'Esperando escritos de Muse para esta nota. Lo que ya esté en cola se escribirá ahora.',
+    museReceiveWriting: 'Escribiendo…',
+    museReceiveWritten: 'Escrito. Cierra esta pantalla para verlo en la nota.',
+    museReceiveCount: '{n} escritos en esta sesión.',
+    museReceiveNoNote: 'Abre esto desde dentro de una nota.',
+    museReceiveNotPermitted:
+      'Esta nota aún no está permitida para los escritos de Muse. Permítela en la lista de notas de los ajustes.',
+    museReceiveHelp:
+      'Los escritos esperan en la cola del puente hasta que se abre esta pantalla. Nada llega mientras no haya una pantalla del plugin abierta.',
+    museNoteListButton: 'Elegir notas',
   },
   fr: {
     askButton: 'Demander à l’IA',
@@ -358,6 +458,11 @@ export const STRINGS = {
     level: 'horizontale',
     connectedTo: 'Connecté à {name}',
     destination: 'Interroge : {name}',
+    versionLine: 'Spellink {plugin} · pont {bridge}',
+    versionPluginOlder:
+      'Ce plugin est plus ancien que le pont. Installez le dernier Spellink.snplg (l’appairage est conservé).',
+    versionBridgeOlder:
+      'Le pont est plus ancien que ce plugin. Mettez à jour le pont sur l’ordinateur (voir le guide d’installation).',
     saved: 'Enregistré.',
     pairButton: 'Appairer avec un pont',
     pairTitle: 'Appairer avec un pont',
@@ -384,7 +489,8 @@ export const STRINGS = {
     pairDenied: 'Le pont a refusé : {detail}',
     pairRefused:
       'Le pont n’accepte plus cet appareil. Demandez un nouveau fichier avec « spellink-bridge device reissue <nom> ».',
-    pairProblems: '{n} élément(s) d’appairage enregistré(s) inutilisable(s).',
+    pairProblems:
+      '{n} ancien(s) enregistrement(s) d’appairage inutilisable(s). L’appairage actuel n’est pas affecté. Pour nettoyer, ouvrez l’app Fichiers, allez dans MyStyle/Spellink-pairing et supprimez les dossiers dont le nom contient : {ids}',
     pairScanQr:
       'Sur l’ordinateur, lancez « spellink-bridge device pair » et saisissez les 8 chiffres ci-dessous. (Avec une caméra : « spellink-bridge device pair --web » lit le code QR.)',
     pairOrType:
@@ -399,5 +505,33 @@ export const STRINGS = {
     diagDone:
       'Terminé. Appuyez sur Envoyer pour le garder dans le journal du pont.',
     back: 'Retour',
+    sectionConnection: 'Connexion',
+    sectionWriting: 'Écriture',
+    sectionBehavior: 'Comportement',
+    sectionMuse: 'Écriture de Muse',
+    musePermissionLabel: 'Autoriser Muse à lire et écrire dans cette note',
+    musePermissionHelp:
+      'Choisissez les notes que Muse peut lire et écrire. Le pont conserve la liste ; le plugin ne peut pas la stocker sur l’appareil. Muse n’écrit que dans les notes autorisées ici.',
+    museNoteListLoading: 'Lecture des notes de cet appareil…',
+    museNoteListEmpty: 'Aucune note trouvée sur cet appareil.',
+    musePermissionNoNote:
+      'Ouvrez les réglages depuis une note pour modifier ce réglage.',
+    musePermissionUnsupported:
+      'Ce pont ne prend pas encore en charge l’écriture de Muse, ce réglage ne peut donc pas être modifié ici. Mettez le pont à jour pour l’utiliser.',
+    sectionData: 'Données',
+    sectionSupport: 'Assistance',
+    museReceiveButton: 'Boîte Muse',
+    museReceiveTitle: 'Boîte Muse',
+    museReceiveWaiting:
+      'En attente des écrits de Muse pour cette note. Ce qui est déjà en file sera écrit maintenant.',
+    museReceiveWriting: 'Écriture…',
+    museReceiveWritten: 'Écrit. Fermez cet écran pour le voir dans la note.',
+    museReceiveCount: '{n} écrits dans cette session.',
+    museReceiveNoNote: 'Ouvrez ceci depuis une note.',
+    museReceiveNotPermitted:
+      'Cette note n’est pas encore autorisée pour les écrits de Muse. Autorisez-la dans la liste des notes des réglages.',
+    museReceiveHelp:
+      'Les écrits attendent dans la file du pont jusqu’à l’ouverture de cet écran. Rien n’arrive tant qu’aucun écran du plugin n’est ouvert.',
+    museNoteListButton: 'Choisir les notes',
   },
 } as const;

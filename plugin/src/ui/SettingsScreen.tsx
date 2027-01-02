@@ -1,18 +1,28 @@
-import React, {useCallback, useEffect, useState} from 'react';
+import {olderSide, PLUGIN_VERSION} from '../version';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {ScrollView, Text, View} from 'react-native';
 import {
   connectFirst,
   noBridgeMessage,
   type BridgeConnection,
 } from '../bridgeClient';
+import {getAskState} from '../askController';
 import {loadBridges} from '../bridgeConfig';
 import {t} from '../i18n';
 import type {Settings} from '../protocol';
 import {forgetThisNote} from '../forget';
-import {closeView, ensurePermissions} from '../sdk';
+import {MuseDelivery} from '../museDelivery';
+import {acquireMuseGate, releaseMuseGate} from '../museGate';
+import {
+  parsePermittedNotes,
+} from '../musePermission';
+import {closeView, ensurePermissions, noteContext} from '../sdk';
 import {show} from '../session';
-import {Button, styles} from './common';
+import {Button, Section, styles, Switch} from './common';
 import {Slider} from './Slider';
+
+type Toggle =
+  'lineTilt' | 'thinkingAnimation' | 'busyNotice' | 'avoidOverwriting';
 
 function describeAngle(deg: number | undefined): string {
   if (!deg) {
@@ -27,9 +37,36 @@ export function SettingsScreen() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [conn, setConn] = useState<BridgeConnection | null>(null);
   const [destination, setDestination] = useState('');
+  const [bridgeVersion, setBridgeVersion] = useState('');
+  /** The notes Muse may read and write in (ADR 0025): seeded from the
+   * welcome, changed only by the toggle below, and sent to the bridge on
+   * every change. The plugin cannot persist this on the device, so the
+   * bridge is the list's home. */
+  const [permitted, setPermitted] = useState<string[]>([]);
+  /** The note that is open now (its file path is the note id the bridge
+   * uses); null when the settings were opened from the plugin list. */
+  const [currentNote, setCurrentNote] = useState<string | null>(null);
+  /** What the delivery callbacks read: the state above, as it is now (the
+   * connection's handlers are set once, when it is made). */
+  const permittedRef = useRef<string[]>([]);
+  const currentNoteRef = useRef<string | null>(null);
+  const settingsRef = useRef<Settings | null>(null);
+  useEffect(() => {
+    permittedRef.current = permitted;
+  }, [permitted]);
+  useEffect(() => {
+    currentNoteRef.current = currentNote;
+  }, [currentNote]);
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
 
   useEffect(() => {
     let c: BridgeConnection | null = null;
+    let delivery: MuseDelivery | null = null;
+    // Delivery has one owner at a time (museGate.ts); when the resident
+    // listener owns it, settings only change permissions.
+    const ownsDelivery = acquireMuseGate('settings');
     (async () => {
       await ensurePermissions();
       try {
@@ -38,20 +75,74 @@ export function SettingsScreen() {
         setStatus(noBridgeMessage(e));
         return;
       }
+      // A Muse-initiated write is delivered on this connection
+      // (muse-write.md W5): there is no resident connection in the plugin,
+      // so a delivery only runs while the settings are open. The settings
+      // frames above keep working as before.
+      delivery = ownsDelivery ? new MuseDelivery({
+        send: m => c?.send(m),
+        settings: () =>
+          settingsRef.current ?? {
+            showProgress: false,
+            lineTilt: true,
+            thinkingAnimation: false,
+            avoidOverwriting: false,
+            busyNotice: true,
+          },
+        permittedNotes: () => permittedRef.current,
+        askFinished: () => getAskState().finished,
+      }) : null;
       c.onMessage = m => {
         if (m.type === 'settings') {
           setSettings(m.settings);
           setStatus(t('saved'));
         } else if (m.type === 'historyCleared') {
           setStatus(t('forgotten', {n: m.notes}));
+        } else if (m.type === 'museWrite') {
+          delivery?.handleWrite(m);
+        } else if (m.type === 'museWriteCancel') {
+          delivery?.handleCancel(m.id);
+        } else if (m.type === 'line') {
+          delivery?.handleLine(m);
+        } else if (m.type === 'done') {
+          delivery?.handleDone(m);
+        } else if (m.type === 'error') {
+          delivery?.handleError(m);
         }
       };
+      c.onClose = () => delivery?.stop();
       setConn(c);
       setDestination(c.provider);
+      setBridgeVersion(c.bridgeVersion);
       setSettings(c.settings);
+      // Seeded here (not read back from the ref, which the effect below
+      // updates only after a render): the note check below runs before that.
+      const seeded = parsePermittedNotes(c.musePermitted) ?? [];
+      setPermitted(seeded);
       setStatus(t('connectedTo', {name: c.name}));
+      // The toggle below is for the note that is open now; like
+      // `forgetThisNote`, there is no note when the settings were opened
+      // from the plugin list rather than from inside a note.
+      noteContext()
+        .then(ctx => {
+          setCurrentNote(ctx.filePath);
+          // The note is open and permitted: tell the bridge this
+          // connection can take a delivery for it (W5). Never to a
+          // bridge without Muse support: it does not know the frame
+          // and would close the connection.
+          if (ownsDelivery && c?.museSupported && seeded.includes(ctx.filePath)) {
+            c.send({type: 'museReady', note: ctx.filePath});
+          }
+        })
+        .catch(() => setCurrentNote(null));
     })();
-    return () => c?.close();
+    return () => {
+      delivery?.stop();
+      c?.close();
+      if (ownsDelivery) {
+        releaseMuseGate('settings');
+      }
+    };
   }, []);
 
   const change = useCallback(
@@ -63,13 +154,7 @@ export function SettingsScreen() {
     [conn, settings],
   );
   const toggle = useCallback(
-    (
-      key:
-        | 'lineTilt'
-        | 'thinkingAnimation'
-        | 'busyNotice'
-        | 'avoidOverwriting',
-    ) => {
+    (key: Toggle) => {
       if (settings) {
         change({[key]: !settings[key]});
       }
@@ -77,105 +162,142 @@ export function SettingsScreen() {
     [change, settings],
   );
 
+
+  const older = olderSide(PLUGIN_VERSION, bridgeVersion);
+  const versionNote = older
+    ? t(older === 'plugin' ? 'versionPluginOlder' : 'versionBridgeOlder')
+    : '';
+
+  const on = (key: Toggle) => () => toggle(key);
   return (
     <View style={styles.screen}>
-      <Text style={styles.title}>{t('settingsTitle')}</Text>
-      {/* Close and diagnostics sit at the top: the page is longer than the screen. */}
-      <View style={styles.row}>
-        <Button label={t('pairButton')} onPress={() => show('pair')} />
-        <Button label={t('diagButton')} onPress={() => show('diagnostics')} />
+      <View style={styles.titleRow}>
+        <Text style={styles.title}>{t('settingsTitle')}</Text>
+        {/* Close stays at the top: the page is longer than the screen. */}
         <Button label={t('close')} onPress={() => void closeView()} />
       </View>
       <ScrollView style={styles.fill}>
-        <Text style={styles.text}>{status}</Text>
-        {destination ? (
-          <Text style={styles.small}>
-            {t('destination', {name: destination})}
-          </Text>
-        ) : null}
-        <View style={styles.row}>
-          <Button
+        <Section title={t('sectionConnection')}>
+          <Text style={styles.statusLine}>{status}</Text>
+          {versionNote ? <Text style={styles.text}>{versionNote}</Text> : null}
+          {destination ? (
+            <Text style={styles.help}>
+              {t('destination', {name: destination})}
+            </Text>
+          ) : null}
+          {bridgeVersion ? (
+            <Text style={styles.help}>
+              {t('versionLine', {
+                plugin: PLUGIN_VERSION,
+                bridge: bridgeVersion,
+              })}
+            </Text>
+          ) : null}
+          <View style={styles.row}>
+            <Button label={t('pairButton')} onPress={() => show('pair')} />
+          </View>
+        </Section>
+
+        <Section title={t('sectionWriting')}>
+          <Switch
+            label={t('lineTilt')}
+            help={t('lineTiltHelp', {
+              angle: describeAngle(settings?.tiltDegrees),
+            })}
+            value={!!settings?.lineTilt}
             disabled={!settings}
-            label={`${t('lineTilt')}: ${settings?.lineTilt ? 'ON' : 'OFF'}`}
-            onPress={() => toggle('lineTilt')}
+            onChange={on('lineTilt')}
           />
-        </View>
-        <Text style={styles.small}>
-          {t('lineTiltHelp', {angle: describeAngle(settings?.tiltDegrees)})}
-        </Text>
-        <View style={styles.row}>
-          <Button
+          <Slider
+            label={t('fullWidthSpacing')}
+            value={settings?.fullWidthSpacing ?? 100}
+            min={100}
+            max={140}
+            step={5}
             disabled={!settings}
-            label={`${t('thinkingAnimation')}: ${
-              settings?.thinkingAnimation ? 'ON' : 'OFF'
-            }`}
-            onPress={() => toggle('thinkingAnimation')}
+            onCommit={v => change({fullWidthSpacing: v})}
           />
-        </View>
-        <Text style={styles.small}>{t('thinkingAnimationHelp')}</Text>
-        <View style={styles.row}>
-          <Button
+          <Slider
+            label={t('halfWidthSpacing')}
+            value={settings?.halfWidthSpacing ?? 110}
+            min={100}
+            max={160}
+            step={5}
             disabled={!settings}
-            label={`${t('avoidOverwritingLabel')}: ${
-              settings?.avoidOverwriting ? 'ON' : 'OFF'
-            }`}
-            onPress={() => toggle('avoidOverwriting')}
+            onCommit={v => change({halfWidthSpacing: v})}
           />
-        </View>
-        <Text style={styles.small}>{t('avoidOverwritingHelp')}</Text>
-        <View style={styles.row}>
-          <Button
+          <Text style={styles.help}>{t('spacingHelp')}</Text>
+        </Section>
+
+        <Section title={t('sectionBehavior')}>
+          <Switch
+            label={t('thinkingAnimation')}
+            help={t('thinkingAnimationHelp')}
+            value={!!settings?.thinkingAnimation}
             disabled={!settings}
-            label={`${t('busyNoticeLabel')}: ${
-              settings?.busyNotice ? 'ON' : 'OFF'
-            }`}
-            onPress={() => toggle('busyNotice')}
+            onChange={on('thinkingAnimation')}
           />
-        </View>
-        <Text style={styles.small}>{t('busyNoticeHelp')}</Text>
-        <Slider
-          label={t('fullWidthSpacing')}
-          value={settings?.fullWidthSpacing ?? 100}
-          min={100}
-          max={140}
-          step={5}
-          disabled={!settings}
-          onCommit={v => change({fullWidthSpacing: v})}
-        />
-        <Slider
-          label={t('halfWidthSpacing')}
-          value={settings?.halfWidthSpacing ?? 110}
-          min={100}
-          max={160}
-          step={5}
-          disabled={!settings}
-          onCommit={v => change({halfWidthSpacing: v})}
-        />
-        <Text style={styles.small}>{t('spacingHelp')}</Text>
-        <View style={styles.row}>
-          <Button
-            disabled={!conn}
-            label={t('forgetThisNote')}
-            onPress={() => {
-              if (conn) {
-                void forgetThisNote(conn).then(r => {
-                  if (r === 'noNote') {
-                    setStatus(t('noNoteOpen'));
-                  }
-                });
-              }
-            }}
+          <Switch
+            label={t('avoidOverwritingLabel')}
+            help={t('avoidOverwritingHelp')}
+            value={!!settings?.avoidOverwriting}
+            disabled={!settings}
+            onChange={on('avoidOverwriting')}
           />
-        </View>
-        <Text style={styles.small}>{t('forgetThisNoteHelp')}</Text>
-        <View style={styles.row}>
-          <Button
-            disabled={!conn}
-            label={t('forgetHistory')}
-            onPress={() => conn?.send({type: 'clearHistory'})}
+          <Switch
+            label={t('busyNoticeLabel')}
+            help={t('busyNoticeHelp')}
+            value={!!settings?.busyNotice}
+            disabled={!settings}
+            onChange={on('busyNotice')}
           />
-        </View>
-        <Text style={styles.small}>{t('forgetHistoryHelp')}</Text>
+        </Section>
+
+        <Section title={t('sectionMuse')}>
+          <Text style={styles.help}>{t('musePermissionHelp')}</Text>
+          <View style={styles.row}>
+            <Button
+              label={t('museNoteListButton')}
+              onPress={() => show('museNotes')}
+            />
+          </View>
+        </Section>
+
+        <Section title={t('sectionData')}>
+          <View style={styles.row}>
+            <Button
+              disabled={!conn}
+              label={t('forgetThisNote')}
+              onPress={() => {
+                if (conn) {
+                  void forgetThisNote(conn).then(r => {
+                    if (r === 'noNote') {
+                      setStatus(t('noNoteOpen'));
+                    }
+                  });
+                }
+              }}
+            />
+          </View>
+          <Text style={styles.help}>{t('forgetThisNoteHelp')}</Text>
+          <View style={styles.row}>
+            <Button
+              disabled={!conn}
+              label={t('forgetHistory')}
+              onPress={() => conn?.send({type: 'clearHistory'})}
+            />
+          </View>
+          <Text style={styles.help}>{t('forgetHistoryHelp')}</Text>
+        </Section>
+
+        <Section title={t('sectionSupport')}>
+          <View style={styles.row}>
+            <Button
+              label={t('diagButton')}
+              onPress={() => show('diagnostics')}
+            />
+          </View>
+        </Section>
       </ScrollView>
     </View>
   );

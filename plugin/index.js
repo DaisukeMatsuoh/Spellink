@@ -12,6 +12,7 @@ const NO_UI = 0;
 
 const ASK_BUTTON_ID = 200;
 const DIAGNOSTICS_BUTTON_ID = 900;
+const RECEIVE_BUTTON_ID = 901;
 
 // The UI (and the crypto it pulls in) loads only when a button opens it, so a failure there
 // can never stop the buttons below from being registered.
@@ -45,15 +46,54 @@ PluginManager.registerButton(SIDEBAR, ['NOTE'], {
   showType: SHOW_UI,
 });
 
+PluginManager.registerButton(SIDEBAR, ['NOTE'], {
+  id: RECEIVE_BUTTON_ID,
+  name: buttonName('museReceiveButton'),
+  icon,
+  // No UI, like the lasso button: pressing it wakes the resident
+  // listener to collect queued Muse writes in the background.
+  showType: NO_UI,
+});
+
 PluginManager.registerButtonListener({
   onButtonPress(event) {
     if (event.id === ASK_BUTTON_ID) {
       require('./src/askController').startAsk();
     } else if (event.id === DIAGNOSTICS_BUTTON_ID) {
       show('diagnostics');
+    } else if (event.id === RECEIVE_BUTTON_ID) {
+      require('./src/museListener').pokeMuseListener();
     }
   },
 });
+
+// Resident Muse-write listener: connect to the bridge at load, so a
+// queued write can land with no plugin screen open. Loaded lazily and
+// guarded, like the UI, so a failure here cannot stop the buttons.
+try {
+  require('./src/museListener').startMuseListener();
+} catch (e) {
+  require('./src/trace').trace('museListener.startFailed', {err: String(e)});
+}
+
+// Pen-up is the natural wake-up: two seconds after the pen lifts,
+// collect any queued Muse writes. Debounced, so writing a sentence
+// does not ask after every stroke.
+let penUpTimer = null;
+try {
+  PluginManager.registerEventListener('event_pen_up', 1, {
+    onMsg() {
+      if (penUpTimer) {
+        clearTimeout(penUpTimer);
+      }
+      penUpTimer = setTimeout(() => {
+        require('./src/museListener').pokeMuseListener();
+      }, 2000);
+    },
+  });
+} catch (e) {
+  require('./src/trace').trace('penUp.registerFailed', {err: String(e)});
+}
 
 // "Settings" entry on the plugin's card in Settings → Apps → Plugins.
 PluginManager.registerConfigButton();

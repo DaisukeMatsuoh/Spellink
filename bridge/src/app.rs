@@ -2,14 +2,15 @@
 //! is told, the ledger and its relay rooms, the status the app page shows, and `serve` itself.
 
 use crate::config::{Config, Store as ConfigStore};
-use crate::connector::{self, RoomSet, ServeFn};
+use crate::connector::{self, McpService, RoomSet, ServeFn};
 use crate::devices::{self, FileStore, Hooks, Registry, registry::PackageData};
 use crate::glyphs::{self, Font};
 use crate::history;
+use crate::musewrite::{MuseWriteService, NoteHistory};
 use crate::protocol::{self, Settings};
-use crate::provider::{Provider, claudecode};
+use crate::provider::{Provider, claudecode, musecode};
 use crate::relay::room_id;
-use crate::server::admin::{AdminDeps, ProviderInfo, StatusInfo};
+use crate::server::admin::{AdminDeps, AiAdmin, AiSettings, ProviderInfo, StatusInfo};
 use crate::server::run::Runs;
 use crate::server::session::{Session, Sessions};
 use crate::server::transport::Transport;
@@ -143,6 +144,34 @@ pub fn status_func(cfg: Arc<Config>, ai_name: String) -> Arc<dyn Fn() -> StatusI
     })
 }
 
+/// The AI settings of the app page: reads them from the saved configuration and saves a change
+/// only after the whole configuration still passes its checks (ADR 0022, S3-S10).
+pub fn ai_admin(shared: Arc<Mutex<Config>>, store: ConfigStore, running: &Arc<Config>) -> AiAdmin {
+    let (running_env, running_text, running_rules) = (running.ai_environment(), running.ai_instructions(), running.tool_rules());
+    let (shared_get, shared_set, store_set) = (shared.clone(), shared, store);
+    AiAdmin {
+        get: Arc::new(move || {
+            let c = shared_get.lock().unwrap();
+            let settings = AiSettings {
+                environment: c.ai_environment(),
+                instructions: c.ai.as_ref().and_then(|a| a.instructions.clone()).unwrap_or_default(),
+                allow: c.ai.as_ref().and_then(|a| a.tools.as_ref()).map(|t| t.allow.clone()).unwrap_or_default(),
+            };
+            let restart = c.ai_environment() != running_env || c.ai_instructions() != running_text || c.tool_rules() != running_rules;
+            (settings, restart)
+        }),
+        set: Arc::new(move |s: AiSettings| {
+            let mut c = shared_set.lock().unwrap();
+            let mut next = c.clone();
+            next.set_ai(s.environment, &s.instructions, &s.allow);
+            next.validate(&store_set.config_file().display().to_string())?;
+            store_set.save(&next)?;
+            *c = next;
+            Ok(())
+        }),
+    }
+}
+
 /// For the log: the addresses a new device would be told.
 pub fn describe_urls(cfg: &Config) -> String {
     let u = device_urls(cfg, "<id>", "");
@@ -204,7 +233,12 @@ pub fn load_font(store: &ConfigStore) -> Result<Arc<Font>, String> {
 pub fn new_provider(cfg: &Config) -> Result<Arc<dyn Provider>, String> {
     let (kind, model, executable) = cfg.provider_settings();
     match kind.as_str() {
-        "claude-code" => Ok(Arc::new(claudecode::Runner::new(&executable, &model)?)),
+        "claude-code" => Ok(Arc::new(claudecode::Runner::new(&executable, &model)?.with_ai(cfg.ai_environment(), cfg.tool_rules(), cfg.ai_instructions()))),
+        // ADR 0024 §4: tools are not passed to Muse Code in the first stage, so the
+        // tool rules are deliberately dropped here; environment and standing
+        // instructions still reach it through the system prompt. The CLI
+        // behaviour itself is UNVERIFIED (see provider::musecode).
+        "muse-code" => Ok(Arc::new(musecode::Runner::new(&executable, &model)?.with_ai(cfg.ai_environment(), cfg.ai_instructions()))),
         other => Err(format!("unknown provider {other:?}")), // Config::validate already refused it
     }
 }
@@ -225,6 +259,42 @@ pub async fn serve() -> Result<(), String> {
     let ai = new_provider(&cfg)?;
     let (first, gap, total) = cfg.provider_timeouts();
     let notes = if cfg.history_chars() > 0 { Arc::new(history::Store::new(store.history_dir())) } else { Arc::new(history::Store::none()) };
+    // The Muse-write service (ADR 0025): one shared instance for the relay
+    // control connections, reading the same history store as the lasso ask
+    // flow. Permissions start empty (all Off) until the plugin sends its
+    // permitted-note list — that sync is a later slice — so live MCP calls
+    // fail as `not_permitted` until then. The queue and the permission list
+    // are reloaded from the private snapshot on disk when one exists
+    // (muse-write.md ❓4, decided: reload); a damaged snapshot is logged
+    // and the bridge starts empty, so the owner grants permission again.
+    let muse_history: Arc<dyn NoteHistory> = notes.clone();
+    let muse_write: McpService = Arc::new(Mutex::new(MuseWriteService::new(muse_history.clone())));
+    let write_store = crate::musewrite_store::MuseWriteStore::new(store.muse_writes_file());
+    match write_store.load(muse_history) {
+        Ok(Some((loaded, report))) => {
+            log(&report.summary());
+            *muse_write.lock().unwrap() = loaded;
+        }
+        Ok(None) => {}
+        Err(e) => log(&format!("muse writes: {e}; starting with an empty queue and no permissions")),
+    }
+    muse_write.lock().unwrap().set_store(write_store.file().to_path_buf());
+    // The Bridge App MCP token screen (ADR 0025 §3): the token the owner
+    // issued, if any, and the channel the relay connections watch for its
+    // hash, so an issued, rotated or revoked token reaches the relay while
+    // the bridge is running. The token itself stays in its 0600 file and
+    // is never logged.
+    let token_store = crate::mcptoken::TokenStore::new(store.mcp_token_file());
+    let initial_token = match token_store.load() {
+        Ok(t) => t,
+        Err(e) => {
+            log(&format!("mcp token: {e}; no token until one is issued"));
+            None
+        }
+    };
+    let initial_hash = initial_token.as_deref().map(crate::relmcp::mcp_token_hash);
+    let (hash_tx, _hash_rx) = tokio::sync::watch::channel(initial_hash);
+    let mcp = crate::mcptoken::mcp_admin(muse_write.clone(), token_store, initial_token, hash_tx.clone());
     let shared = Arc::new(Mutex::new(loaded));
     let (cfg_for_settings, store_for_settings, log_for_settings) = (shared.clone(), store.clone(), log.clone());
     let (cfg_for_set, store_for_set) = (shared.clone(), store.clone());
@@ -267,6 +337,26 @@ pub async fn serve() -> Result<(), String> {
     });
 
     let cancel = CancellationToken::new();
+    // Periodic Muse-write upkeep (W8/W12 while running, not only on
+    // restart), and draining save-failure log lines so a failed snapshot
+    // save is never silent. The interval is provisional (muse-write.md).
+    {
+        let (svc, log, stop) = (muse_write.clone(), log.clone(), cancel.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(crate::musewrite::MAINTENANCE_INTERVAL_SECS));
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = tick.tick() => {
+                        if let Some(line) = svc.lock().unwrap().maintenance() {
+                            log(&line);
+                        }
+                    }
+                }
+            }
+        });
+    }
     let sessions = Arc::new(Sessions::default());
     let deps_cell: Arc<OnceLock<Arc<Deps>>> = Arc::new(OnceLock::new());
     let (registry, rooms) = start_devices(&cancel, &store, &cfg, &log, &sessions, &deps_cell)?;
@@ -294,18 +384,32 @@ pub async fn serve() -> Result<(), String> {
         sessions: sessions.clone(),
         pair_request_wait: Duration::ZERO,
         pairing_max: Duration::ZERO,
+        muse_write: Some(muse_write.clone()),
     });
     deps_cell.set(deps.clone()).map_err(|_| "the server is already set up".to_string())?;
     if let Some(rooms) = &rooms {
         sync_rooms(rooms, &registry, &deps_cell);
     }
-    let admin = AdminDeps { devices: registry, token: admin_token, package: package_builder(cfg_arc.clone()), status: Some(status_func(cfg_arc.clone(), ai.name())) };
+    let admin = AdminDeps {
+        devices: registry,
+        token: admin_token,
+        package: package_builder(cfg_arc.clone()),
+        status: Some(status_func(cfg_arc.clone(), ai.name())),
+        ai: Some(ai_admin(shared.clone(), store.clone(), &cfg_arc)),
+        mcp: Some(mcp),
+    };
     let (pages, problems) = ui::pages();
     for p in problems {
         log(&p);
     }
     let router = http::router(deps.clone(), Some(admin), Some(pages));
 
+    if cfg.duplicate_tool_rules() > 0 {
+        log(&format!("ai.tools.allow: {} repeated rule(s) were dropped", cfg.duplicate_tool_rules()));
+    }
+    if !cfg.tool_rules().is_empty() {
+        log(&format!("ai tools are on: {} rule(s) allowed", cfg.tool_rules().len()));
+    }
     for bad in cfg.bad_relays() {
         log(&format!("relayUrl/relayUrls: {bad:?} is not used (it must be only wss://host[:port])"));
     }
@@ -318,7 +422,7 @@ pub async fn serve() -> Result<(), String> {
             })
         };
         for relay in cfg.relays() {
-            tokio::spawn(connector::connect(cancel.clone(), relay, cfg.token.clone(), serve_fn.clone(), log.clone()));
+            tokio::spawn(connector::connect_with_mcp(cancel.clone(), relay, cfg.token.clone(), serve_fn.clone(), log.clone(), muse_write.clone(), Some(hash_tx.clone())));
         }
     }
     if let (Some(identity), Some(l)) = (lan_identity, cfg.lan.clone()) {

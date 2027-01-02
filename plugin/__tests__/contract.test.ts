@@ -8,10 +8,7 @@ import {MAX_EXTRA_PAGES, parseFrame, parseSettings} from '../src/frames';
 // change on the bridge: `cd bridge && UPDATE_GOLDEN=1 cargo test --test contract`.
 const golden: Record<string, unknown>[] = JSON.parse(
   fs.readFileSync(
-    path.join(
-      __dirname,
-      '../../bridge/testdata/frames.golden.json',
-    ),
+    path.join(__dirname, '../../bridge/testdata/frames.golden.json'),
     'utf8',
   ),
 );
@@ -55,6 +52,14 @@ describe('the frames the bridge sends are accepted by the plugin', () => {
     expect(typeof w.bridge).toBe('string');
     expect(typeof (w as {provider?: unknown}).provider).toBe('string'); // shown in the settings
     expect(w.protocol).toBe(1);
+    // The capability signal is always present (true when the bridge
+    // offers Muse writes, false when it does not), so the plugin can
+    // tell a current bridge with nothing permitted yet apart from an
+    // older bridge without Muse support. Readers that pick only the
+    // fields they know — as an older plugin does — ignore it.
+    expect(typeof (w as {museSupported?: unknown}).museSupported).toBe(
+      'boolean',
+    );
     const s = parseSettings(w.settings);
     // what the bridge sent survives the plugin's checks unchanged
     expect(s.showProgress).toBe(w.settings.showProgress);

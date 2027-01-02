@@ -56,4 +56,9 @@ pub struct Deps {
     /// Bound a pairing channel (zero: defaults 10 s / 5 min).
     pub pair_request_wait: Duration,
     pub pairing_max: Duration,
+    /// The Muse-write service (ADR 0025), shared with the relay control
+    /// connections: the plugin's permitted-note list lands here, and the
+    /// welcome names the notes already permitted. `None` in tests and in
+    /// bridges that do not offer Muse writes.
+    pub muse_write: Option<crate::connector::McpService>,
 }

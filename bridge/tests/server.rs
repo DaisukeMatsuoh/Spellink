@@ -858,9 +858,12 @@ async fn an_answer_that_outgrows_its_pages_is_cut_and_the_ai_is_stopped() {
     tokio::time::timeout(Duration::from_secs(5), stopped.notified()).await.expect("the AI must stop when no more can be written");
 }
 
-/// Small frames must not wait for a delayed acknowledgement (Nagle's algorithm): the handshake and
-/// the welcome of a session on the loopback take a few milliseconds, not the ~40 ms a stalled
-/// small write costs. The Go bridge gets this from its HTTP server; here it is set on the listener.
+/// Small frames must not wait for a delayed acknowledgement (Nagle's algorithm): the bridge
+/// sends the handshake's second message and then the welcome, two small frames back to back,
+/// and the welcome must follow at once, not after the ~40 ms a stalled small write costs. The
+/// Go bridge gets this from its HTTP server; here it is set on the listener. Only the gap
+/// between the two frames is measured, not the whole opening: how long the handshake's
+/// cryptography takes says nothing about Nagle, and on a busy machine it alone can pass 25 ms.
 #[tokio::test]
 async fn small_frames_are_not_held_back_by_nagle() {
     use spellink_bridge::server::{Deps, http};
@@ -873,20 +876,111 @@ async fn small_frames_are_not_held_back_by_nagle() {
     let app = http::router(Arc::new(deps), None, None).into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let url = format!("ws://{addr}/v1");
-    let mut times = vec![];
-    for _ in 0..7 {
-        let t = std::time::Instant::now();
+    let mut fastest = Duration::MAX;
+    for _ in 0..20 {
         let (mut ws, _) = tokio_tungstenite::connect_async_with_config(&url, None, true).await.unwrap();
         use futures_util::{SinkExt, StreamExt};
         let (init, m1) = spellink_bridge::securechan::Initiator::start(&spellink_bridge::securechan::psk("secret")).unwrap();
         ws.send(tokio_tungstenite::tungstenite::Message::Binary(m1.into())).await.unwrap();
         let _ = ws.next().await.unwrap().unwrap(); // message 2
+        let t = std::time::Instant::now();
         let _ = init;
         let _ = ws.next().await.unwrap().unwrap(); // the welcome
-        times.push(t.elapsed());
+        fastest = fastest.min(t.elapsed());
+        if fastest < Duration::from_millis(25) {
+            break;
+        }
     }
-    times.sort();
-    // the fastest of 7: a busy machine can slow some openings, but with Nagle's algorithm every
-    // opening waits 40 ms or more, so none would be quick
-    assert!(times[0] < Duration::from_millis(25), "the fastest of 7 sessions opened in {:?}: small frames are being held back", times[0]);
+    // One welcome that follows at once is enough. A busy machine can delay some, so allow more
+    // attempts; the 25 ms line itself stays, because with Nagle's algorithm the welcome waits
+    // 40 ms or more behind message 2 every time and would never come in under it.
+    assert!(fastest < Duration::from_millis(25), "the quickest welcome followed message 2 after {fastest:?}: small frames are being held back");
+}
+
+#[tokio::test]
+async fn a_probe_is_answered_with_the_size_it_carried_and_stores_nothing() {
+    let url = start(ai(|_, _, _, _| async { Ok(String::new()) })).await;
+    let data = json!({"strokes": [[1, 2, 3], [4, 5, 6]]});
+    let want = data.to_string().len();
+    let got = converse(&url, vec![hello(), json!({"type": "probe", "id": "p1", "data": data})], |m| m["type"] == "probeAck").await;
+    assert_eq!(got[1]["id"], "p1", "{got:?}");
+    assert_eq!(got[1]["bytes"], want, "{got:?}");
+}
+
+#[tokio::test]
+async fn a_probe_without_an_id_is_refused() {
+    let url = start(ai(|_, _, _, _| async { Ok(String::new()) })).await;
+    let got = converse(&url, vec![hello(), json!({"type": "probe", "data": {}})], |m| m["type"] == "error").await;
+    assert_eq!(got[1]["code"], "bad_request", "{got:?}");
+}
+
+/// An AI that notes what it was told to prepare for (docs/spec/ai-warm.md).
+struct Spy {
+    prepared: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl spellink_bridge::provider::Provider for Spy {
+    fn name(&self) -> String {
+        "spy".into()
+    }
+    fn ask<'a>(&'a self, _r: spellink_bridge::provider::Request, s: spellink_bridge::provider::Sink, _c: tokio_util::sync::CancellationToken) -> spellink_bridge::provider::AskFuture<'a> {
+        Box::pin(async move {
+            text(&s, "はい。");
+            Ok("はい。".to_string())
+        })
+    }
+    fn prepare<'a>(&'a self, system: String, lang: String, _log: Arc<dyn Fn(&str) + Send + Sync>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.prepared.lock().unwrap().push((system, lang));
+        })
+    }
+}
+
+async fn wait_for(what: &str, cond: impl Fn() -> bool) {
+    for _ in 0..100 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(ms(20)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+#[tokio::test]
+async fn a_prepare_tells_the_ai_the_system_prompt_the_ask_would_have_and_is_not_answered() {
+    let prepared = Arc::new(Mutex::new(Vec::new()));
+    let url = start(Arc::new(Spy { prepared: prepared.clone() })).await;
+    let mut c = Client::connect(&url).await;
+    c.send(hello()).await;
+    c.send(json!({"type": "prepare", "lang": "en", "layout": layout()})).await;
+    c.send(json!({"type": "probe", "id": "after"})).await; // the next frame after `prepare` is this one's answer
+    let got = c.until(|m| m["type"] == "probeAck").await;
+    assert_eq!(got.len(), 2, "welcome and the probe's answer; `prepare` is not answered: {got:?}");
+    wait_for("the AI was told", || !prepared.lock().unwrap().is_empty()).await;
+    let (system, lang) = prepared.lock().unwrap()[0].clone();
+    assert_eq!(lang, "en");
+    assert!(system.contains("words"), "the English prompt with its length: {system}");
+}
+
+#[tokio::test]
+async fn a_prepare_that_is_not_valid_is_ignored_and_the_connection_goes_on() {
+    let prepared = Arc::new(Mutex::new(Vec::new()));
+    let url = start(Arc::new(Spy { prepared: prepared.clone() })).await;
+    let mut c = Client::connect(&url).await;
+    c.send(hello()).await;
+    c.send(json!({"type": "prepare", "lang": "ja"})).await; // no layout
+    c.send(json!({"type": "prepare", "lang": "ja", "layout": {"x": 10, "y": 10, "width": -5, "pageHeight": 1000, "bottomMargin": 20, "charSize": 40}})).await;
+    c.send(json!({"type": "probe", "id": "after"})).await;
+    let got = c.until(|m| m["type"] == "probeAck").await;
+    assert_eq!(got.len(), 2, "no error frame: {got:?}");
+    tokio::time::sleep(ms(100)).await;
+    assert!(prepared.lock().unwrap().is_empty(), "nothing was prepared for a prepare that is not valid");
+}
+
+#[tokio::test]
+async fn an_ask_after_a_prepare_is_answered_as_always() {
+    let prepared = Arc::new(Mutex::new(Vec::new()));
+    let url = start(Arc::new(Spy { prepared })).await;
+    let got = converse(&url, vec![hello(), json!({"type": "prepare", "lang": "ja", "layout": layout()}), ask("q1", "note", "今日は？")], |m| m["type"] == "done").await;
+    assert!(got.iter().any(|m| m["type"] == "line"), "{got:?}");
 }

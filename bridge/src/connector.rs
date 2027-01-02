@@ -1,7 +1,9 @@
 //! The bridge's side of the relay (Go: internal/relay/connector.go): stay registered with it, and
 //! serve every plugin session it announces.
 
+use crate::musewrite::MuseWriteService;
 use crate::relay::{ACCEPT_PATH, BRIDGE_PATH, CLIENT_PATH, room_id};
+use crate::relmcp::{handle_mcp_control, mcp_token_frame, mcp_token_revoke_frame};
 use crate::server::LogFn;
 use crate::server::transport::Transport;
 use futures_util::{SinkExt, StreamExt};
@@ -10,6 +12,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
@@ -17,6 +20,11 @@ pub type Unit = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Handles one plugin session arriving through the relay: the socket and who it is.
 pub type ServeFn = Arc<dyn Fn(Transport, String) -> Unit + Send + Sync>;
+
+/// The bridge's Muse-write service, shared with the relay control connection
+/// so an `{"type":"mcp",...}` message can be answered (ADR 0025, table 3).
+/// `None` until the app wires one in.
+pub type McpService = Arc<Mutex<MuseWriteService>>;
 
 /// Pings keep NAT mappings and proxies (e.g. Cloudflare's idle timeout) from dropping us.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -33,13 +41,38 @@ pub async fn connect(cancel: CancellationToken, relay_base: String, token: Strin
     connect_room(cancel, relay_base, room_id(&token), serve, log).await;
 }
 
+/// Like `connect`, but the bridge also answers MCP tool calls arriving over
+/// the control connection (`{"type":"mcp",...}` -> `{"type":"mcp_result",...}`).
+/// `mcp_token_hash` is the channel the Bridge App's token screen sends the
+/// current MCP token hash on (`None` when no token was issued, or when the
+/// bridge has no relay MCP screen): the hash is sent once per control
+/// connection, and again whenever it changes, so an issued, rotated or
+/// revoked token reaches the relay without waiting for a reconnect. The
+/// token itself never travels here — only its hash.
+pub async fn connect_with_mcp(cancel: CancellationToken, relay_base: String, token: String, serve: ServeFn, log: LogFn, mcp: McpService, mcp_token_hash: Option<watch::Sender<Option<String>>>) {
+    connect_room_with_mcp(cancel, relay_base, room_id(&token), serve, log, Some(mcp), mcp_token_hash).await;
+}
+
 /// `connect` for a room id that is already known (one device's secret gives one room).
 pub async fn connect_room(cancel: CancellationToken, relay_base: String, room: String, serve: ServeFn, log: LogFn) {
+    connect_room_with_mcp(cancel, relay_base, room, serve, log, None, None).await;
+}
+
+/// Like `connect_room`, with an optional Muse-write service and MCP token hash.
+pub async fn connect_room_with_mcp(cancel: CancellationToken, relay_base: String, room: String, serve: ServeFn, log: LogFn, mcp: Option<McpService>, mcp_token_hash: Option<watch::Sender<Option<String>>>) {
     let base = relay_base.trim_end_matches('/').to_string();
     let mut backoff = Duration::from_secs(1);
+    // The last hash this bridge registered with this relay, kept across
+    // reconnects: if the token was rotated or revoked while offline, the
+    // next connection revokes the old hash before registering the new
+    // one, so the old token cannot survive at the relay.
+    let mut last_registered: Option<String> = None;
     while !cancel.is_cancelled() {
         let started = Instant::now();
-        let err = connect_once(&cancel, &base, &room, &serve, &log).await;
+        // A fresh subscription per attempt, so a reconnect re-reads the
+        // current hash (an issued token is not lost to a dropped connection).
+        let hash_rx = mcp_token_hash.as_ref().map(|tx| tx.subscribe());
+        let err = connect_once(&cancel, &base, &room, &serve, &log, mcp.as_ref(), hash_rx, &mut last_registered).await;
         if cancel.is_cancelled() {
             return;
         }
@@ -55,7 +88,16 @@ pub async fn connect_room(cancel: CancellationToken, relay_base: String, room: S
     }
 }
 
-async fn connect_once(cancel: &CancellationToken, base: &str, room: &str, serve: &ServeFn, log: &LogFn) -> String {
+async fn connect_once(
+    cancel: &CancellationToken,
+    base: &str,
+    room: &str,
+    serve: &ServeFn,
+    log: &LogFn,
+    mcp: Option<&McpService>,
+    mut hash_rx: Option<watch::Receiver<Option<String>>>,
+    last_registered: &mut Option<String>,
+) -> String {
     let url = format!("{base}{BRIDGE_PATH}?room={room}");
     let mut ws = tokio::select! {
         r = tokio_tungstenite::connect_async_with_config(url, None, true) => match r {
@@ -65,6 +107,16 @@ async fn connect_once(cancel: &CancellationToken, base: &str, room: &str, serve:
         _ = cancel.cancelled() => return "cancelled".into(),
     };
     log(&format!("relay: connected to {base}"));
+    // Register this bridge's MCP token hash for the room, when one exists, so
+    // the relay can bind MCP calls to this room (ADR 0025 §3). The token
+    // itself never travels here — only its hash.
+    let mut registered: Option<String> = hash_rx.as_ref().and_then(|rx| rx.borrow().clone());
+    for frame in registration_frames(last_registered.as_deref(), registered.as_deref()) {
+        if ws.send(Message::Text(frame.into())).await.is_err() {
+            return "the relay closed the connection".into();
+        }
+    }
+    *last_registered = registered.clone();
     // the relay answers pings, so a connection that has said nothing for two intervals is dead
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
@@ -72,6 +124,43 @@ async fn connect_once(cancel: &CancellationToken, base: &str, room: &str, serve:
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return "cancelled".into(),
+            // The Bridge App issued, rotated or revoked the token: the old
+            // hash is revoked first, so the old token stops working at
+            // once, then the new one is registered (either may be absent).
+            // The token itself never travels here — only its hash.
+            open = async {
+                match &mut hash_rx {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => {
+                        futures_util::future::pending::<()>().await;
+                        true
+                    }
+                }
+            } => {
+                if !open {
+                    // The sender is gone with the bridge itself; stop
+                    // watching, the cancel token ends this loop.
+                    hash_rx = None;
+                    continue;
+                }
+                let Some(rx) = &mut hash_rx else { continue };
+                let next = rx.borrow_and_update().clone();
+                if next == registered {
+                    continue;
+                }
+                if let Some(old) = &registered {
+                    if ws.send(Message::Text(mcp_token_revoke_frame(old).into())).await.is_err() {
+                        return "the relay closed the connection".into();
+                    }
+                }
+                if let Some(new) = &next {
+                    if ws.send(Message::Text(mcp_token_frame(new).into())).await.is_err() {
+                        return "the relay closed the connection".into();
+                    }
+                }
+                registered = next;
+                *last_registered = registered.clone();
+            }
             _ = ping.tick() => {
                 if last_heard.elapsed() > PING_INTERVAL * 2 + Duration::from_secs(10) {
                     return "the relay went silent".into();
@@ -88,25 +177,67 @@ async fn connect_once(cancel: &CancellationToken, base: &str, room: &str, serve:
                     Some(Ok(Message::Close(f))) => return format!("the relay closed the connection: {f:?}"),
                     Some(Ok(Message::Text(t))) => {
                         let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else { continue };
-                        let (Some("session"), Some(sid)) = (v["type"].as_str(), v["id"].as_str().filter(|s| !s.is_empty())) else { continue };
-                        let (u, serve, log, cancel) = (format!("{base}{ACCEPT_PATH}?room={room}&session={}", urlencode(sid)), serve.clone(), log.clone(), cancel.clone());
-                        let sid = sid.to_string();
-                        tokio::spawn(async move {
-                            let sc = tokio::select! {
-                                r = tokio_tungstenite::connect_async_with_config(u, None, true) => match r {
-                                    Ok((sc, _)) => sc,
-                                    Err(e) => return log(&format!("relay: accept {sid}: {e}")),
-                                },
-                                _ = cancel.cancelled() => return,
-                            };
-                            serve(Transport::from_tungstenite(sc), "relay".into()).await;
-                        });
+                        match v["type"].as_str() {
+                            Some("session") => {
+                                let Some(sid) = v["id"].as_str().filter(|s| !s.is_empty()) else { continue };
+                                let (u, serve, log, cancel) = (format!("{base}{ACCEPT_PATH}?room={room}&session={}", urlencode(sid)), serve.clone(), log.clone(), cancel.clone());
+                                let sid = sid.to_string();
+                                tokio::spawn(async move {
+                                    let sc = tokio::select! {
+                                        r = tokio_tungstenite::connect_async_with_config(u, None, true) => match r {
+                                            Ok((sc, _)) => sc,
+                                            Err(e) => return log(&format!("relay: accept {sid}: {e}")),
+                                        },
+                                        _ = cancel.cancelled() => return,
+                                    };
+                                    serve(Transport::from_tungstenite(sc), "relay".into()).await;
+                                });
+                            }
+                            // One MCP tool call from the relay (ADR 0025, table 3):
+                            // dispatch it against the Muse-write service and
+                            // send the `mcp_result` back on this same control
+                            // connection. No note text is logged here.
+                            Some("mcp") => {
+                                if let Some(svc) = mcp {
+                                    // Hold the lock only for the dispatch:
+                                    // a std MutexGuard is not Send, so it must
+                                    // not be held across the send below.
+                                    let reply = {
+                                        let mut svc = svc.lock().unwrap();
+                                        handle_mcp_control(&v, &mut svc).map(|r| r.to_string())
+                                    };
+                                    if let Some(reply) = reply {
+                                        if ws.send(Message::Text(reply.into())).await.is_err() {
+                                            return "the relay closed the connection".into();
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     Some(Ok(_)) => {}
                 }
             }
         }
     }
+}
+
+/// The frames a fresh control connection sends about the MCP token hash:
+/// revoke the previously registered hash first when it differs from the
+/// current one (rotation/revocation while offline), then register the
+/// current hash. Hashes only, never the token.
+fn registration_frames(last: Option<&str>, current: Option<&str>) -> Vec<String> {
+    let mut frames = Vec::new();
+    if let Some(old) = last {
+        if Some(old) != current {
+            frames.push(mcp_token_revoke_frame(old));
+        }
+    }
+    if let Some(new) = current {
+        frames.push(mcp_token_frame(new));
+    }
+    frames
 }
 
 fn urlencode(s: &str) -> String {
@@ -274,5 +405,25 @@ mod tests {
         let u = client_url("wss://relay.example/", "secret");
         assert_eq!(u, format!("wss://relay.example/v1/relay/client?room={}", room_id("secret")));
         assert!(!u.contains("secret"));
+    }
+
+    #[test]
+    fn reconnecting_after_an_offline_rotation_revokes_the_old_hash_first() {
+        // Rotated while offline: revoke old, then register new.
+        let frames = registration_frames(Some("oldhash"), Some("newhash"));
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].contains("mcp_token_revoke") && frames[0].contains("oldhash"), "{}", frames[0]);
+        assert!(frames[1].contains("\"mcp_token\"") && frames[1].contains("newhash"), "{}", frames[1]);
+        // Revoked while offline: revoke only.
+        let frames = registration_frames(Some("oldhash"), None);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].contains("mcp_token_revoke"));
+        // Unchanged: register only, no revoke of the current hash.
+        let frames = registration_frames(Some("samehash"), Some("samehash"));
+        assert_eq!(frames.len(), 1);
+        assert!(!frames[0].contains("revoke"));
+        // First connection with a token: register only.
+        assert_eq!(registration_frames(None, Some("newhash")).len(), 1);
+        assert!(registration_frames(None, None).is_empty());
     }
 }

@@ -11,7 +11,7 @@ providerOk	{name} is ready: {path}	{name} を使えます: {path}	{name} está l
 providerMissing	{name} was not found on this computer. Install it and log in, then reload this page.	{name} がこのパソコンに見つかりません。インストールしてログインしてから、このページを開き直してください。	No se encontró {name} en este ordenador. Instálalo e inicia sesión; después recarga esta página.	{name} est introuvable sur cet ordinateur. Installez-le et connectez-vous, puis rechargez cette page.
 relayOn	Devices can reach this bridge away from home (relay on).	外出先の端末からも、このブリッジに届きます（中継を使用中）。	Los dispositivos pueden llegar a este puente fuera de casa (relé activado).	Les appareils peuvent joindre ce pont hors de chez vous (relais activé).
 relayOff	Only devices on addresses listed in the settings can reach this bridge.	設定にある住所から届く端末だけが、このブリッジを使えます。	Solo los dispositivos en las direcciones indicadas en los ajustes pueden llegar a este puente.	Seuls les appareils aux adresses indiquées dans les réglages peuvent joindre ce pont.
-noAddress	No wss:// address is set, so a new device cannot be told where to connect. Set extraUrls, lan or relayUrl in config.json.	wss:// の住所が設定されていないので、新しい端末に接続先を教えられません。config.json の extraUrls・lan・relayUrl を設定してください。	No hay ninguna dirección wss:// configurada, así que no se puede indicar a un dispositivo nuevo dónde conectarse. Configura extraUrls, lan o relayUrl en config.json.	Aucune adresse wss:// n’est définie : impossible d’indiquer à un nouvel appareil où se connecter. Définissez extraUrls, lan ou relayUrl dans config.json.
+noAddress	No way for a device to reach this bridge is set up: the relay is off and there is no home or tunnel address. Turn the relay on (relayUrls in config.json).	この橋(ブリッジ)に端末がつながる道がありません。中継が無効で、家の直結・トンネルの住所もありません。config.json の relayUrls で中継を有効にしてください。	No hay ninguna vía para que un dispositivo llegue a este puente: el relé está desactivado y no hay dirección local ni de túnel. Activa el relé (relayUrls en config.json).	Aucun chemin n’est prévu pour qu’un appareil joigne ce pont : le relais est désactivé et il n’y a ni adresse locale ni tunnel. Activez le relais (relayUrls dans config.json).
 devicesTitle	Devices	端末	Dispositivos	Appareils
 noDevices	No devices yet. Add one below.	端末はまだありません。下で追加してください。	Aún no hay dispositivos. Añade uno abajo.	Aucun appareil pour l’instant. Ajoutez-en un ci-dessous.
 stateIssued	Setup file made. Install it on the device, then tap Pair there. (valid until {until})	セットアップファイルを作りました。端末に入れて、端末で「ペアリング」を押してください（{until} まで有効）。	Archivo de configuración creado. Instálalo en el dispositivo y pulsa Emparejar allí. (válido hasta {until})	Fichier d’installation créé. Installez-le sur l’appareil, puis appuyez sur Appairer. (valable jusqu’au {until})
@@ -43,3 +43,38 @@ doneReissue	A new setup file was made and saved to your Downloads. Install it on
 doneForget	Deleted.	削除しました。	Borrado.	Retiré.
 doneSave	The setup file was saved to your Downloads.	セットアップファイルをダウンロードに保存しました。	El archivo de configuración se guardó en Descargas.	Le fichier d’installation a été enregistré dans Téléchargements.
 failed	Could not do that ({why}).	できませんでした（{why}）。	No se pudo hacer ({why}).	Impossible ({why}).
+aiTitle	AI settings	AI の設定	Ajustes de la IA	Réglages de l’IA
+aiEnvironmentLabel	Tell the AI the date, time zone and kind of OS	AI に日時・タイムゾーン・OS の種類を伝える	Decir a la IA la fecha, la zona horaria y el tipo de sistema	Indiquer à l’IA la date, le fuseau horaire et le type de système
+aiEnvironmentHint	Lets it answer "what time is it" and dates in your schedule. Nothing else about this computer is sent.	「今は？」や予定の日付に答えられるようにします。このパソコンのほかの情報は渡しません。	Le permite responder «qué hora es» y fechas de tu agenda. No se envía nada más de este ordenador.	Lui permet de répondre à « quelle heure est-il » et aux dates de votre agenda. Rien d’autre sur cet ordinateur n’est envoyé.
+aiInstructionsLabel	Your standing instructions	常に伝える指示	Tus instrucciones permanentes	Vos instructions permanentes
+aiInstructionsHint	Added to every question: how to address you, what to assume, the tone. Up to 2000 characters.	毎回の質問に付けます。呼び方、前提、口調など。2000 文字まで。	Se añaden a cada pregunta: cómo dirigirse a ti, qué suponer, el tono. Hasta 2000 caracteres.	Ajoutées à chaque question : comment s’adresser à vous, quoi supposer, le ton. 2000 caractères au maximum.
+aiAllowLabel	Commands the AI may run	AI が実行してよいコマンド	Comandos que la IA puede ejecutar	Commandes que l’IA peut exécuter
+aiAllowHint	One per line, like Bash(date). Empty means none. They run with your own rights on this computer, so keep each one narrow: Bash(date), not Bash(cat:*).	1 行に 1 つ、Bash(date) の形。空なら何も実行させません。このパソコンの、あなたの権限で動くので、狭く書いてください（Bash(cat:*) ではなく Bash(date)）。	Uno por línea, como Bash(date). Vacío significa ninguno. Se ejecutan con tus propios permisos en este ordenador: mantén cada uno estrecho, Bash(date), no Bash(cat:*).	Une par ligne, comme Bash(date). Vide : aucune. Elles s’exécutent avec vos propres droits sur cet ordinateur : restez précis, Bash(date), pas Bash(cat:*).
+aiSave	Save	保存	Guardar	Enregistrer
+aiSaved	Saved.	保存しました。	Guardado.	Enregistré.
+aiSavedRestart	Saved. Restart the bridge for it to take effect.	保存しました。ブリッジを再起動すると効きます。	Guardado. Reinicia el puente para que surta efecto.	Enregistré. Redémarrez le pont pour que cela prenne effet.
+aiRestart	These settings are saved but not in use yet: restart the bridge.	この設定は保存済みですが、まだ使われていません。ブリッジを再起動してください。	Estos ajustes están guardados pero aún no se usan: reinicia el puente.	Ces réglages sont enregistrés mais pas encore utilisés : redémarrez le pont.
+mcpTitle	Writing into notes	ノートへの書き込み	Escribir en las notas	Écrire dans les notes
+mcpHint	A token lets the Muse personal agent write into notes you permitted, through the relay. Keep it secret: anyone with it can write into your permitted notes.	トークンがあると、Muse パーソナルエージェントが、許可したノートに中継経由で書き込めるようになります。他の人に教えないでください。持っている人は、許可したノートに書き込めてしまいます。	Un token permite al agente personal de Muse escribir en las notas que permitiste, a través del relé. Mantenlo en secreto: quien lo tenga puede escribir en tus notas permitidas.	Un jeton permet à l’agent personnel Muse d’écrire dans les notes que vous avez autorisées, via le relais. Gardez-le secret : quiconque le possède peut écrire dans vos notes autorisées.
+mcpNoToken	No token yet. Issue one to connect.	トークンはまだありません。つなぐには発行してください。	Aún no hay token. Emite uno para conectar.	Aucun jeton pour l’instant. Émettez-en un pour connecter.
+mcpHasToken	Token issued (fingerprint {fp}).	トークンを発行済みです（指紋 {fp}）。	Token emitido (huella {fp}).	Jeton émis (empreinte {fp}).
+mcpTokenLabel	Token (shown once)	トークン（1 回だけ表示）	Token (se muestra una vez)	Jeton (affiché une seule fois)
+mcpCopy	Copy	コピー	Copiar	Copier
+mcpCopied	Copied.	コピーしました。	Copiado.	Copié.
+mcpCopyHint	Copy the token by selecting it.	トークンを選んでコピーしてください。	Copia el token seleccionándolo.	Copiez le jeton en le sélectionnant.
+mcpIssue	Issue a token	トークンを発行	Emitir un token	Émettre un jeton
+mcpRotate	Rotate (make a new one)	作り直す（新しいものにする）	Rotar (crear uno nuevo)	Renouveler (en créer un nouveau)
+mcpRevoke	Revoke	失効させる	Revocar	Révoquer
+mcpKillLabel	Stop writes from Muse	Muse からの書き込みを止める	Detener los escritos de Muse	Arrêter les écrits de Muse
+mcpKillHint	While on, no new writing is accepted. Writing already queued stays queued.	オンの間は、新しい書き込みを受け付けません。キューにある書き込みは、そのまま置きます。	Mientras esté activado, no se acepta ningún escrito nuevo. Los escritos en cola se quedan en cola.	Tant qu’il est activé, aucun nouvel écrit n’est accepté. Les écrits en file d’attente y restent.
+mcpKillSaved	Saved.	保存しました。	Guardado.	Enregistré.
+mcpNotesTitle	Permitted notes	許可されたノート	Notas permitidas	Notes autorisées
+mcpNoNotes	No notes are permitted yet. Permit a note on the device.	許可されたノートはまだありません。端末でノートを許可してください。	Aún no hay notas permitidas. Permite una nota en el dispositivo.	Aucune note autorisée pour l’instant. Autorisez une note sur l’appareil.
+mcpStateOn	permitted	許可中	permitida	autorisée
+mcpStateSuspended	paused	一時停止中	en pausa	en pause
+mcpStateOff	off	オフ	desactivada	désactivée
+confirmMcpRotate	Make a new token? The old token stops working, and every note's permission goes back to off — permit them again on the device.	新しいトークンを作りますか？ 古いトークンは使えなくなり、すべてのノートの許可はオフに戻ります。端末で許可し直してください。	¿Crear un token nuevo? El token anterior dejará de funcionar y el permiso de todas las notas volverá a desactivarse; vuelve a permitirlas en el dispositivo.	Créer un nouveau jeton ? L’ancien ne fonctionnera plus et l’autorisation de chaque note reviendra à désactivée : autorisez-les de nouveau sur l’appareil.
+confirmMcpRevoke	Revoke the token? The personal agent will no longer be able to write into notes.	トークンを失効させますか？ パーソナルエージェントは、ノートに書き込めなくなります。	¿Revocar el token? El agente personal ya no podrá escribir en las notas.	Révoquer le jeton ? L’agent personnel ne pourra plus écrire dans les notes.
+doneMcpIssue	Token issued. Copy it now — it is shown only this once.	トークンを発行しました。今コピーしてください。1 回だけの表示です。	Token emitido. Cópialo ahora: solo se muestra esta vez.	Jeton émis. Copiez-le maintenant : il n’est affiché qu’une seule fois.
+doneMcpRotate	A new token was made. Copy it now — it is shown only this once. The old token no longer works.	新しいトークンを作りました。今コピーしてください。1 回だけの表示です。古いトークンはもう使えません。	Se creó un token nuevo. Cópialo ahora: solo se muestra esta vez. El token anterior ya no funciona.	Un nouveau jeton a été créé. Copiez-le maintenant : il n’est affiché qu’une seule fois. L’ancien jeton ne fonctionne plus.
+doneMcpRevoke	Revoked.	失効させました。	Revocado.	Révoqué.

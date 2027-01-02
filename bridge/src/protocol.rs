@@ -28,6 +28,23 @@ fn is_zero(n: &i64) -> bool {
 ///   - "setSettings": settings — change user settings stored on the bridge
 ///   - "clearHistory": forget the conversations of every note
 ///   - "forgetNote": note — forget the conversation of that note only
+///   - "musePermissions": notes — the plugin's permitted-note list for this
+///     session (ADR 0025, table 2): the bridge grants the notes newly in the
+///     list and revokes the ones this session granted before but no longer
+///     lists. Permission is granted only in the plugin, never by MCP.
+///   - "museWriteAck": id, ok, reason — the plugin's answer to a `museWrite`
+///     delivery: whether the write finished, and why not when it did not.
+///     An ack for an unknown write id is ignored (a late result, I1).
+///   - "museReady": note — the plugin is ready to receive a delivery for
+///     the note that is open now (W5): the bridge answers with a `museWrite`
+///     frame for the head of that note's queue, or with nothing when
+///     nothing is queued or the note is not permitted any more.
+///   - "museWriteLayout": id, layout — the plugin's placement for a
+///     `museWrite` delivery (W5): where the appended text goes. The bridge
+///     checks the layout (`valid_layout`), composes the text with it, and
+///     streams `line` / `done` frames back, as for a lasso answer.
+///   - "probe": id, data — a speed measurement: the bridge stores nothing and answers `probeAck`
+///     with the size of `data` as it arrived, so the plugin can time a payload of a known size
 ///   - "pairRequest": id (the device's id), gen, code (eight digits shown on the device) — only
 ///     on the pairing channel (a session opened with B); the owner confirms the code at the bridge
 ///   - "pairAck": id, gen — the device has stored K (pairing channel)
@@ -59,6 +76,29 @@ pub struct ClientMessage {
     pub generation: i64,
     #[serde(default, skip_serializing_if = "is_empty")]
     pub code: String,
+    /// `musePermissions`: the plugin's permitted-note list for this session.
+    /// `None` when the frame carries no list at all (refused, not an empty
+    /// list: an empty list is a real sync that revokes what this session
+    /// granted before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<Vec<String>>,
+    /// `museWriteAck`: whether the `museWrite` delivery finished. `None`
+    /// when the frame does not say (refused, not a failure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// `museWriteAck`: why a delivery did not finish (a short error string,
+    /// never note text; at most 256 characters, the `WriteFailure` cap).
+    #[serde(default, skip_serializing_if = "is_empty")]
+    pub reason: String,
+    /// `museWriteAck` / `museWriteProgress`: characters of this attempt's
+    /// text already written on the device (W6), so a re-delivery sends
+    /// only the remainder. `None` when the frame does not say.
+    #[serde(default, rename = "writtenChars", skip_serializing_if = "Option::is_none")]
+    pub written_chars: Option<usize>,
+    /// `museNoteText`: the recognised text of a permitted note, pushed
+    /// by the plugin so `read_note` can return it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 impl ClientMessage {
@@ -140,6 +180,24 @@ pub struct Welcome {
     pub version: String,
     pub protocol: i64,
     pub settings: Settings,
+    /// The notes this bridge already permits Muse to write in (ADR 0025):
+    /// the plugin seeds its permission toggle from this on connect, so a
+    /// grant made in an earlier session is not lost when the plugin restarts
+    /// (the plugin cannot persist data on the device). Empty when the bridge
+    /// offers no Muse writes, or nothing is permitted yet — omitted then, so
+    /// an older plugin ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "musePermitted")]
+    pub muse_permitted: Vec<String>,
+    /// Whether this bridge offers Muse-initiated writes at all (ADR 0025).
+    /// Always sent, even when nothing is permitted yet: `musePermitted`
+    /// alone cannot tell "an older bridge without Muse support" (which
+    /// drops the connection on an unknown `musePermissions` frame) from
+    /// "a current bridge where nothing is permitted yet" (the field is
+    /// omitted then). The plugin disables its permission toggle and sends
+    /// no Muse frames unless this is true. An older plugin reads only the
+    /// welcome fields it knows, so the extra field is ignored there.
+    #[serde(rename = "museSupported")]
+    pub muse_supported: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -166,6 +224,52 @@ pub struct LineFrame {
     pub seq: i64,
     #[serde(flatten)]
     pub line: InkLine,
+}
+
+/// A Muse-initiated write, handed to the plugin (W5): the write id, the
+/// note id, and the text to append (at most 2000 characters). The plugin
+/// answers with a `museWriteLayout`, then writes the `line` frames the
+/// bridge composes from it, and acks with `museWriteAck`.
+#[derive(Debug, Serialize)]
+pub struct MuseWrite {
+    #[serde(rename = "type")]
+    pub kind: &'static str, // "museWrite"
+    pub id: String,
+    pub note: String,
+    pub text: String,
+}
+
+/// The answer to a `museReady` that started no delivery (nothing queued
+/// for that note, or it is not permitted): the plugin asks about its
+/// permitted notes one at a time and waits for this (or a `museWrite`)
+/// before asking about the next, so readiness is synchronised instead
+/// of staggered by a timer.
+#[derive(Debug, Serialize)]
+pub struct MuseReadyResult {
+    #[serde(rename = "type")]
+    pub kind: &'static str, // "museReadyResult"
+    pub note: String,
+}
+
+/// Cancels a `museWrite` delivery in flight (W7); written strokes are kept.
+/// The plugin stops writing and sends no ack: the bridge has already moved
+/// the write to Cancelled. No caller sends this yet — the trigger (the
+/// Bridge App or an MCP cancel) is still to be wired up — but the frame and
+/// the plugin's handling of it are in place.
+#[derive(Debug, Serialize)]
+pub struct MuseWriteCancel {
+    #[serde(rename = "type")]
+    pub kind: &'static str, // "museWriteCancel"
+    pub id: String,
+}
+
+/// The answer to a "probe": its id and the size, in bytes, of the data it carried.
+#[derive(Debug, Serialize)]
+pub struct ProbeAck {
+    #[serde(rename = "type")]
+    pub kind: &'static str, // "probeAck"
+    pub id: String,
+    pub bytes: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -245,6 +349,49 @@ mod tests {
     }
 
     #[test]
+    fn a_muse_permissions_message_reads_the_plugins_list() {
+        let m = ClientMessage::parse(br#"{"type":"musePermissions","notes":["diary","other"]}"#).unwrap();
+        assert_eq!(m.kind.as_str(), "musePermissions");
+        assert_eq!(m.notes.as_deref(), Some(["diary".to_string(), "other".to_string()].as_slice()));
+        // No list at all is not an empty list: the session must refuse it,
+        // not revoke everything this session granted.
+        assert_eq!(ClientMessage::parse(br#"{"type":"musePermissions"}"#).unwrap().notes, None);
+        assert_eq!(ClientMessage::parse(br#"{"type":"musePermissions","notes":[]}"#).unwrap().notes, Some(vec![]));
+        // A list that is not a list is not a message at all.
+        assert!(ClientMessage::parse(br#"{"type":"musePermissions","notes":"diary"}"#).is_err());
+    }
+
+    #[test]
+    fn a_muse_write_ack_reads_ok_and_reason() {
+        let m = ClientMessage::parse(br#"{"type":"museWriteAck","id":"w1","ok":true,"reason":""}"#).unwrap();
+        assert_eq!((m.kind.as_str(), m.id.as_str(), m.ok), ("museWriteAck", "w1", Some(true)));
+        let m = ClientMessage::parse(br#"{"type":"museWriteAck","id":"w1","ok":false,"reason":"not_implemented"}"#).unwrap();
+        assert_eq!((m.ok, m.reason.as_str()), (Some(false), "not_implemented"));
+        // No `ok` is not a failure: the session must refuse it.
+        assert_eq!(ClientMessage::parse(br#"{"type":"museWriteAck","id":"w1"}"#).unwrap().ok, None);
+    }
+
+    #[test]
+    fn the_welcome_names_the_notes_muse_may_already_write_in() {
+        let w = Welcome { kind: "welcome", bridge: "b".into(), provider: String::new(), version: "0".into(), protocol: 1, settings: Settings::default(), muse_permitted: vec!["diary".into()], muse_supported: true };
+        assert_eq!(
+            serde_json::to_string(&w).unwrap(),
+            r#"{"type":"welcome","bridge":"b","version":"0","protocol":1,"settings":{"showProgress":false,"lineTilt":false,"tiltDegrees":0.0,"thinkingAnimation":false,"fullWidthSpacing":0,"halfWidthSpacing":0,"avoidOverwriting":false,"busyNotice":false},"musePermitted":["diary"],"museSupported":true}"#
+        );
+        // Nothing permitted yet: `musePermitted` is omitted, but the
+        // capability signal is still sent, so the plugin can tell this
+        // bridge apart from an older bridge without Muse support (whose
+        // welcome carries neither field).
+        let w = Welcome { kind: "welcome", bridge: "b".into(), provider: String::new(), version: "0".into(), protocol: 1, settings: Settings::default(), muse_permitted: vec![], muse_supported: true };
+        let json = serde_json::to_string(&w).unwrap();
+        assert!(!json.contains("musePermitted"), "{json}");
+        assert!(json.contains(r#""museSupported":true"#), "{json}");
+        // No Muse service: the signal says so, explicitly.
+        let w = Welcome { kind: "welcome", bridge: "b".into(), provider: String::new(), version: "0".into(), protocol: 1, settings: Settings::default(), muse_permitted: vec![], muse_supported: false };
+        assert!(serde_json::to_string(&w).unwrap().contains(r#""museSupported":false"#));
+    }
+
+    #[test]
     fn frames_have_the_shape_the_plugin_validates() {
         let line = LineFrame { kind: "line", id: "q".into(), seq: 3, line: InkLine { index: 0, page: 1, text: "あ".into(), strokes: vec![], cont: false } };
         assert_eq!(serde_json::to_string(&line).unwrap(), r#"{"type":"line","id":"q","seq":3,"index":0,"page":1,"text":"あ","strokes":[]}"#);
@@ -259,6 +406,26 @@ mod tests {
         e.id = "q".into();
         e.seq = Some(0);
         assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"type":"error","id":"q","seq":0,"code":"bad_request","message":"m"}"#, "seq 0 is still a seq");
+    }
+
+    #[test]
+    fn a_muse_ready_reads_the_note_and_a_layout_reads_id_and_layout() {
+        let m = ClientMessage::parse(br#"{"type":"museReady","note":"diary"}"#).unwrap();
+        assert_eq!((m.kind.as_str(), m.note.as_str()), ("museReady", "diary"));
+        let m = ClientMessage::parse(br#"{"type":"museWriteLayout","id":"w1","layout":{"x":1,"y":2,"width":3,"pageHeight":4,"bottomMargin":5,"charSize":6,"maxPages":2}}"#).unwrap();
+        assert_eq!((m.kind.as_str(), m.id.as_str()), ("museWriteLayout", "w1"));
+        let l = m.layout.unwrap();
+        assert_eq!((l.page_height, l.max_pages), (4.0, 2));
+        // A layout that is not an object is not a message at all.
+        assert!(ClientMessage::parse(br#"{"type":"museWriteLayout","id":"w1","layout":5}"#).is_err());
+    }
+
+    #[test]
+    fn muse_write_frames_have_the_shape_the_plugin_validates() {
+        let w = MuseWrite { kind: "museWrite", id: "w1".into(), note: "diary".into(), text: "hello".into() };
+        assert_eq!(serde_json::to_string(&w).unwrap(), r#"{"type":"museWrite","id":"w1","note":"diary","text":"hello"}"#);
+        let c = MuseWriteCancel { kind: "museWriteCancel", id: "w1".into() };
+        assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"type":"museWriteCancel","id":"w1"}"#);
     }
 
     #[test]

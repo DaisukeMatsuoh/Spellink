@@ -3,6 +3,7 @@ import {ScrollView, Text, TouchableWithoutFeedback, View} from 'react-native';
 import * as diag from '../diagnostics';
 import {t} from '../i18n';
 import {closeView} from '../sdk';
+import {show} from '../session';
 import {DeveloperScreen} from './DeveloperScreen';
 import {Button, styles} from './common';
 
@@ -57,6 +58,7 @@ export function DiagnosticsScreen() {
           onPress={run('check', async () => {
             await diag.environment(log);
             await diag.network(log);
+            await diag.noteProbe(log);
             log(t('diagDone'));
           })}
         />
@@ -65,6 +67,7 @@ export function DiagnosticsScreen() {
           label={t('diagSend')}
           onPress={run('report', () => diag.sendReport(all.current, log))}
         />
+        <Button label={t('settingsTitle')} onPress={() => show('settings')} />
         <Button label={t('close')} onPress={() => void closeView()} />
       </View>
       <ScrollView style={styles.fill}>

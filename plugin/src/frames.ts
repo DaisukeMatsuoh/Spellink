@@ -2,6 +2,7 @@
 // I5). A bridge may be a different version, buggy, or not ours at all; the types in protocol.ts
 // say what we expect, not what arrives.
 import type {BridgeMessage, InkStroke, Settings} from './protocol';
+import {MAX_MUSE_TEXT_CHARS, validNoteId} from './musePermission';
 
 /** Long answers continue on up to this many freshly inserted pages after the current one. */
 export const MAX_EXTRA_PAGES = 2;
@@ -91,6 +92,11 @@ export function parseFrame(raw: unknown, maxPage: number): Parsed {
         kind: 'frame',
         frame: {type: 'settings', settings: parseSettings(raw.settings)},
       };
+    case 'probeAck':
+      if (!isStr(raw.id, MAX_FRAME_ID_CHARS) || !isInt(raw.bytes, 0, 1e9)) {
+        return bad('probeAck without an id or a size');
+      }
+      return {kind: 'frame', frame: raw as unknown as BridgeMessage};
     case 'historyCleared':
       if (!isInt(raw.notes, 0, 1e9)) {
         return bad('historyCleared without a count');
@@ -141,6 +147,34 @@ export function parseFrame(raw: unknown, maxPage: number): Parsed {
       }
       if (raw.id !== undefined && !isStr(raw.id, MAX_FRAME_ID_CHARS)) {
         return bad('error id is not a string');
+      }
+      return {kind: 'frame', frame: raw as unknown as BridgeMessage};
+    case 'museWrite': {
+      // I39: a Muse-initiated write (ADR 0025). The write id and the note id
+      // follow the bridge's `valid_id` (1–128 characters, no control
+      // characters, no whitespace); the text is 1–2000 characters.
+      // `museDelivery.ts` writes the text as handwriting and acks it.
+      if (!validNoteId(raw.id) || !validNoteId(raw.note)) {
+        return bad('museWrite without a write id or a note id');
+      }
+      if (
+        typeof raw.text !== 'string' ||
+        raw.text.length === 0 ||
+        [...raw.text].length > MAX_MUSE_TEXT_CHARS
+      ) {
+        return bad('museWrite text is missing or too long');
+      }
+      return {kind: 'frame', frame: raw as unknown as BridgeMessage};
+    }
+    case 'museReadyResult': {
+      if (!validNoteId(raw.note)) {
+        return bad('museReadyResult without a note id');
+      }
+      return {kind: 'frame', frame: raw as unknown as BridgeMessage};
+    }
+    case 'museWriteCancel':
+      if (!validNoteId(raw.id)) {
+        return bad('museWriteCancel without a write id');
       }
       return {kind: 'frame', frame: raw as unknown as BridgeMessage};
     default:

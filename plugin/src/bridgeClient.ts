@@ -1,8 +1,10 @@
+import {parseVersion} from './version';
 import type {BridgeEndpoint} from './bridgeConfig';
 import {MAX_EXTRA_PAGES, parseFrame, parseSettings} from './frames';
 import {t} from './i18n';
 import {NoiseInitiator, pskFromToken, type SecureChannel} from './noise';
 import type {BridgeMessage, ClientMessage, Settings} from './protocol';
+import {museSupportedFromWelcome, parsePermittedNotes} from './musePermission';
 import {trace} from './trace';
 import {utf8Decode, utf8Encode} from './utf8';
 
@@ -42,6 +44,18 @@ export class BridgeConnection {
     readonly settings: Settings,
     /** The AI the bridge asks, as the bridge names it ("" if it did not say). */
     readonly provider = '',
+    /** The bridge's own version ("" if it did not say, or said something we cannot use). */
+    readonly bridgeVersion = '',
+    /** The notes the bridge already permits Muse to write in (ADR 0025):
+     * the welcome names them, so the settings screen can seed its
+     * permission toggle from them. */
+    readonly musePermitted: string[] = [],
+    /** Whether the bridge offers Muse-initiated writes (ADR 0025): the
+     * welcome says so explicitly. False for an older bridge, whose
+     * welcome carries no such field; the settings screen then disables
+     * its permission toggle instead of sending frames the older bridge
+     * would drop the connection over. */
+    readonly museSupported = false,
   ) {
     ws.onmessage = e => {
       let m: {value: unknown} | null;
@@ -97,7 +111,10 @@ export interface ConnectAttempt {
  * the relay a refusal looks like an absent bridge, so only direct and tunnel addresses can tell.
  */
 export class NoBridgeError extends Error {
-  constructor(message: string, readonly refused: string[]) {
+  constructor(
+    message: string,
+    readonly refused: string[],
+  ) {
     super(message);
   }
 }
@@ -285,6 +302,14 @@ export function connectFirst(
               typeof w.provider === 'string' && w.provider.length <= 128
                 ? w.provider
                 : '',
+              typeof w.version === 'string' && parseVersion(w.version)
+                ? w.version
+                : '',
+              // A welcome that does not name permitted notes, or names a
+              // damaged list, seeds an empty list: nothing is permitted
+              // until the user grants it in the settings.
+              parsePermittedNotes(w.musePermitted) ?? [],
+              museSupportedFromWelcome(w.museSupported),
             ),
           );
         };

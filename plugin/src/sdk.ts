@@ -39,18 +39,18 @@ export class UnexpectedError extends SdkError {}
 /** Which outcome of the spec's "結果" table an error is. */
 export function classify(e: unknown): Outcome {
   if (e instanceof NoteMovedError) {
-    return 'NOP';
+    return 'NoteChanged';
   }
   if (e instanceof CallTimeoutError) {
-    return 'SIL';
+    return 'NoAnswer';
   }
   if (e instanceof RefusedError) {
-    return 'REF';
+    return 'Refused';
   }
   if (e instanceof UnexpectedError) {
-    return 'ODD';
+    return 'Unexpected';
   }
-  return 'FAIL';
+  return 'Failed';
 }
 
 type ApiResponse<T> = {
@@ -123,108 +123,192 @@ const HEAVY_CALLS = new Set([
 ]);
 
 /**
- * How a request may share the note app with others. `exclusive`: it changes the note or depends
- * on its state (save, insert, delete, jump, create…), so nothing else runs beside it. `shared`:
- * it only reads data of an element we already hold (a stroke's points), so such reads may run
- * side by side — but never beside an exclusive request.
+ * What a request is, which decides how it waits and what happens to its place when the caller
+ * gives up (docs/spec/host-requests.md). `manager`: asks the plugin host, not the note (permissions,
+ * opening a screen): outside the line of note requests. `read`: reads the state of the note app:
+ * never beside a `mutate`, one at a time; its place is given back when the caller gives up (a read
+ * that runs late cannot harm the note). `mutate`: changes the note: one at a time, and its place
+ * is given back only when the host has answered (it may still be running; sending another on top
+ * of it could corrupt the note). `shared`: reads data of an element we already hold (a stroke's
+ * points): up to MAX_SHARED side by side, never beside a `mutate` or a `read`.
  */
-export type Share = 'exclusive' | 'shared';
+export type Kind = 'manager' | 'read' | 'mutate' | 'shared';
+
+const MANAGER_CALLS = new Set([
+  'hasPermission',
+  'requestPermission',
+  'getDeviceType',
+  'getPluginDirPath',
+  'showPluginView',
+]);
+const READ_CALLS = new Set([
+  'getCurrentFilePath',
+  'getPenInfo',
+  'canHandwrite',
+  'getCurrentPageNum',
+  'getNoteTotalPageNum',
+  'getPageSize',
+  'getLassoRect',
+  'getLassoElements',
+  'getElements',
+  'getNotePageTemplate',
+  'recognizeElements',
+]);
+
+/** The kind of a request: from its name, unless the caller says (`shared`). A name we do not know is a `mutate` (the safe one). */
+export function kindOf(api: string): Kind {
+  if (MANAGER_CALLS.has(api)) {
+    return 'manager';
+  }
+  return READ_CALLS.has(api) ? 'read' : 'mutate';
+}
 
 /** At most this many shared reads are in flight at once. */
 const MAX_SHARED = 8;
+/** At most this many manager requests are in flight at once. */
+const MAX_MANAGER = 4;
 
 interface Job {
   api: string;
-  share: Share;
+  kind: Kind;
   start: () => Promise<unknown>;
+  started: boolean;
+  /** Its place in the line has been given back (once). */
+  released: boolean;
   /** The caller stopped waiting: if it has not started yet, it is never sent. */
   abandoned: boolean;
   run: (p: Promise<unknown>) => void;
 }
 
-const waiting: Job[] = [];
+const waiting: Job[] = []; // the line of note requests (read, mutate, shared), in the order asked
+const managerWaiting: Job[] = [];
 let sharedRunning = 0;
-let exclusiveRunning = false;
+let readRunning = false;
+let mutateRunning = false; // from the start until the host answers (also after the caller gave up)
+let managerRunning = 0;
 
 /** Tests that abandon a call which never settles must not block the next test. */
 export function resetHostQueueForTests(): void {
   waiting.length = 0;
+  managerWaiting.length = 0;
   sharedRunning = 0;
-  exclusiveRunning = false;
+  readRunning = false;
+  mutateRunning = false;
+  managerRunning = 0;
 }
 
-/** Starts whatever may start now, in the order requests were made. */
+/** Gives back a started job's place, once. Then whatever waits may start. */
+function release(job: Job): void {
+  if (job.released) {
+    return;
+  }
+  job.released = true;
+  switch (job.kind) {
+    case 'manager':
+      managerRunning--;
+      break;
+    case 'read':
+      readRunning = false;
+      break;
+    case 'mutate':
+      mutateRunning = false;
+      break;
+    case 'shared':
+      sharedRunning--;
+      break;
+  }
+  pump();
+}
+
+function launch(job: Job): void {
+  job.started = true;
+  if (HEAVY_CALLS.has(job.api)) {
+    trace(`${job.api}.begin`);
+  }
+  let pending: Promise<unknown>;
+  try {
+    pending = Promise.resolve(job.start());
+  } catch (e) {
+    pending = Promise.reject(e);
+  }
+  // The host has settled: the place is always given back then (a late answer after the caller
+  // gave up included; for a `read` it was given back already).
+  const free = () => release(job);
+  pending.then(free, free);
+  job.run(pending);
+}
+
+/** Starts whatever may start now, in the order requests were made (docs/spec/host-requests.md). */
 function pump(): void {
+  while (managerWaiting.length > 0 && managerRunning < MAX_MANAGER) {
+    const job = managerWaiting.shift()!;
+    if (job.abandoned) {
+      continue; // its caller gave up while it waited: never send it
+    }
+    managerRunning++;
+    launch(job);
+  }
   while (waiting.length > 0) {
     const job = waiting[0];
     if (job.abandoned) {
-      waiting.shift(); // its caller gave up while it waited: never send it
+      waiting.shift();
       continue;
     }
-    if (job.share === 'exclusive') {
-      if (sharedRunning > 0 || exclusiveRunning) {
-        return; // wait for everything running to settle; nothing behind it may jump ahead
-      }
-      exclusiveRunning = true;
-    } else {
-      if (exclusiveRunning || sharedRunning >= MAX_SHARED) {
+    if (job.kind === 'shared') {
+      if (mutateRunning || readRunning || sharedRunning >= MAX_SHARED) {
         return;
       }
       sharedRunning++;
+    } else {
+      // read and mutate run alone; nothing behind them may jump ahead
+      if (mutateRunning || readRunning || sharedRunning > 0) {
+        return;
+      }
+      if (job.kind === 'read') {
+        readRunning = true;
+      } else {
+        mutateRunning = true;
+      }
     }
     waiting.shift();
-    if (HEAVY_CALLS.has(job.api)) {
-      trace(`${job.api}.begin`);
-    }
-    let pending: Promise<unknown>;
-    try {
-      pending = Promise.resolve(job.start());
-    } catch (e) {
-      pending = Promise.reject(e);
-    }
-    // The slot is given back when the host has settled — including a request whose caller gave up.
-    const free = () => {
-      if (job.share === 'exclusive') {
-        exclusiveRunning = false;
-      } else {
-        sharedRunning--;
-      }
-      pump();
-    };
-    pending.then(free, free);
-    job.run(pending);
+    launch(job);
   }
 }
 
 /**
- * Every request to the note app goes through here. Requests that change the note or depend on its
- * state run one at a time, in order; independent reads of elements we hold may run together
- * (bounded), but never beside one of the others. A request starts only once what must come
- * before it has *settled* — including one we gave up waiting for, which may still be running
- * inside the note app. Waiting in line counts towards the timeout, so while the host is stuck
- * requests fail with CallTimeoutError instead of piling up, and a request whose caller already
- * gave up is never sent late.
+ * Every request to the host goes through here. Note requests wait in one line (see `Kind`); a
+ * request starts only once what must come before it has finished. Waiting in line counts towards
+ * the timeout, so while the note app is stuck requests fail with CallTimeoutError instead of
+ * piling up, and a request whose caller already gave up is never sent late. `shared` is the only
+ * kind a caller names; every other kind comes from the request's name.
  */
 export function native<T>(
   api: string,
   start: () => Promise<T>,
-  share: Share = 'exclusive',
+  share?: 'shared',
 ): Promise<T> {
   let job!: Job;
   const run = new Promise<T>((resolve, reject) => {
     job = {
       api,
-      share,
+      kind: share ?? kindOf(api),
       start,
+      started: false,
+      released: false,
       abandoned: false,
       run: p => (p as Promise<T>).then(resolve, reject),
     };
   });
   run.catch(() => {}); // the caller has stopped listening after a timeout
-  waiting.push(job);
+  (job.kind === 'manager' ? managerWaiting : waiting).push(job);
   pump();
   return withTimeout(api, run, () => {
     job.abandoned = true;
+    // A started read, shared or manager request gives its place back now (it cannot harm the
+    // note if it runs late); a started mutate keeps it until the host answers.
+    if (job.started && job.kind !== 'mutate') {
+      release(job);
+    }
     pump(); // a request that was only waiting for this one can now be dropped or started
   });
 }
@@ -233,7 +317,7 @@ export function native<T>(
 export async function raw<T>(
   api: string,
   start: () => Promise<T>,
-  share: Share = 'exclusive',
+  share?: 'shared',
 ): Promise<T> {
   const started = Date.now();
   try {
@@ -341,17 +425,30 @@ export async function showView(): Promise<boolean> {
   }
 }
 
-/** Closes the plugin's own screen. */
-export async function closeView(): Promise<void> {
+/**
+ * Closes the plugin's own screen. It does NOT wait in the line of requests to the note app: it
+ * touches no note, and a person who cannot leave a screen is stuck (the only way out would be to
+ * restart the device). When an earlier request never gets an answer, everything behind it in the
+ * line waits for ever — this one must still go out. Returns whether the host said it closed.
+ */
+export async function closeView(): Promise<boolean> {
+  const started = Date.now();
   try {
-    const ok = await raw('closePluginView', () =>
-      PluginManager.closePluginView(),
+    const ok = await withTimeout(
+      'closePluginView',
+      Promise.resolve().then(() => PluginManager.closePluginView()),
+      () => {},
     );
     if (ok === false) {
       trace('closePluginView.refused');
     }
-  } catch {
-    // already recorded by raw()
+    return ok !== false;
+  } catch (e) {
+    trace('closePluginView', {
+      ms: Date.now() - started,
+      err: (e as Error).message,
+    });
+    return false;
   }
 }
 
@@ -385,6 +482,29 @@ export async function noteContext(): Promise<NoteContext> {
   if (!isInt(page) || page < 0) {
     unexpected('getCurrentPageNum', 'not a page number');
   }
+  const size = await call<Size>('getPageSize', () =>
+    PluginFileAPI.getPageSize(filePath, page),
+  );
+  if (
+    !isFiniteNumber(size?.width) ||
+    !isFiniteNumber(size?.height) ||
+    size.width <= 0 ||
+    size.height <= 0
+  ) {
+    unexpected('getPageSize', 'not a size');
+  }
+  return {filePath, page, size};
+}
+
+/**
+ * A note's context from its file alone, without it being open: its last
+ * page and that page's size. For Muse writes into a permitted note that
+ * is not the open one; whether the file APIs below really write into a
+ * closed note is what the receive screen is finding out on the device.
+ */
+export async function fileNoteContext(filePath: string): Promise<NoteContext> {
+  const total = await totalPages(filePath);
+  const page = Math.max(0, total - 1);
   const size = await call<Size>('getPageSize', () =>
     PluginFileAPI.getPageSize(filePath, page),
   );
@@ -557,6 +677,11 @@ export async function writeStrokes(
   userData?: string,
   /** Diagnostics only: leave the elements in the native cache (the caller recycles them). */
   keepInCache = false,
+  /** Layer index to write into; leave out to let the note app choose (the usual case). */
+  layer?: number,
+  /** Write into this note file through the file API instead of the open
+   * note through the comm API (a Muse write into a note that is not open). */
+  filePath?: string,
 ): Promise<string[]> {
   const mode = await probeFillMode();
   const elements: Element[] = [];
@@ -593,9 +718,15 @@ export async function writeStrokes(
       }
     }
     const t = Date.now();
-    await callChecked('insertPageElements', () =>
-      PluginCommAPI.insertPageElements(elements, page),
-    );
+    if (filePath) {
+      await callChecked('insertElements', () =>
+        PluginFileAPI.insertElements(filePath, page, elements),
+      );
+    } else {
+      await callChecked('insertPageElements', () =>
+        PluginCommAPI.insertPageElements(elements, page, layer),
+      );
+    }
     if (timing) {
       timing.insert += Date.now() - t;
     }
@@ -624,7 +755,7 @@ const BLANK_TEMPLATE = 'style_blank';
  * Inserts a new page at `page` (later pages move down) using the same template as `likePage`,
  * and turns the view to it. The steps and what each outcome means are the "挿入" table of
  * docs/spec/page-turn.md (src/insertTable.generated.ts): the steps below only do the work and
- * report OK / FAIL / REF / SIL / NOP / ODD; the table decides whether to go on, to fall back
+ * report Ok / Failed / Refused / NoAnswer / NoteChanged / Unexpected; the table decides whether to go on, to fall back
  * (blank template, a view that would not turn) or to stop — and whether the note may have been
  * changed when it stops. On a stop the error that caused it is thrown.
  */
@@ -639,7 +770,7 @@ export async function insertPageAfter(
   const step = (work: () => Promise<void>) => async (): Promise<Outcome> => {
     try {
       await work();
-      return 'OK';
+      return 'Ok';
     } catch (e) {
       failure = e;
       return classify(e);
@@ -648,17 +779,17 @@ export async function insertPageAfter(
   const end = await runProcedure({
     name: 'insert',
     table: INSERT_TABLE,
-    start: 'OPEN',
-    ends: ['DONE', 'ABORT0', 'ABORT1'],
+    start: 'CheckNote',
+    ends: ['Done', 'AbortClean', 'AbortDirty'],
     steps: {
       // saving acts on whatever note is open: it must be ours
-      OPEN: step(() => ensureOpen(filePath)),
+      CheckNote: step(() => ensureOpen(filePath)),
       // a save that was refused stops everything: never insert with unsaved edits
-      SAVE: step(() => saveNote()),
-      COUNT1: step(async () => {
+      Save: step(() => saveNote()),
+      CountBefore: step(async () => {
         before = await totalPages(filePath);
       }),
-      TEMPLATE: step(async () => {
+      GetTemplate: step(async () => {
         const t = await call<{name: string; md5: string}>(
           'getNotePageTemplate',
           () => PluginFileAPI.getNotePageTemplate(filePath, likePage),
@@ -669,13 +800,13 @@ export async function insertPageAfter(
         }
         template = t.name;
       }),
-      INSERT: step(() =>
+      InsertPage: step(() =>
         callChecked('insertNotePage', () =>
           PluginFileAPI.insertNotePage({notePath: filePath, page, template}),
         ),
       ),
       // "Inserted" is only believed once the note really has one more page.
-      COUNT2: step(async () => {
+      CountAfter: step(async () => {
         const after = await totalPages(filePath);
         if (after <= before) {
           trace('insertNotePage.notGrown', {d: {before, after}});
@@ -686,7 +817,7 @@ export async function insertPageAfter(
           );
         }
       }),
-      JUMP: step(() => jumpToPageIn(filePath, page)),
+      Jump: step(() => jumpToPageIn(filePath, page)),
     },
     handlers: {
       X0: () => {},
@@ -699,7 +830,7 @@ export async function insertPageAfter(
       X4: () => {},
     },
   });
-  if (end !== 'DONE') {
+  if (end !== 'Done') {
     throw failure ?? new Error(`inserting a page ended at ${end}`);
   }
 }
@@ -784,7 +915,7 @@ export async function writeStrokesAt(
   const step = (work: () => Promise<void>) => async (): Promise<Outcome> => {
     try {
       await work();
-      return 'OK';
+      return 'Ok';
     } catch (e) {
       failure = e;
       return classify(e);
@@ -795,12 +926,25 @@ export async function writeStrokesAt(
   const end = await runProcedure({
     name: 'write',
     table: WRITE_TABLE,
-    start: 'OPEN',
-    ends: ['WRITTEN', 'ABORT0', 'ABORT1'],
+    start: 'CheckNote',
+    ends: ['Written', 'AbortClean', 'AbortDirty'],
     steps: {
-      OPEN: step(() => ensureOpen(filePath)),
-      WRITE: step(async () => {
-        await writeStrokes(strokes, page, pen, undefined, userData);
+      CheckNote: step(() => ensureOpen(filePath)),
+      WriteStrokes: step(async () => {
+        // Where an answer write's time goes (creating the strokes, filling their points,
+        // inserting): recorded for every one, so the report of a real question shows it. The
+        // thinking wave's strokes carry a marker and are left out (they would fill the recorder).
+        const timing: WriteTiming = {create: 0, fill: 0, insert: 0};
+        await writeStrokes(strokes, page, pen, timing, userData);
+        if (!userData) {
+          trace('write.timing', {
+            d: {
+              strokes: strokes.length,
+              points: strokes.reduce((n, s) => n + s.p.length / 2, 0),
+              ...timing,
+            },
+          });
+        }
       }),
     },
     handlers: {
@@ -811,9 +955,77 @@ export async function writeStrokesAt(
       X4: () => {},
     },
   });
-  if (end !== 'WRITTEN') {
+  if (end !== 'Written') {
     throw failure ?? new Error(`writing ended at ${end}`);
   }
+}
+
+/**
+ * Writes strokes to `page` of the note file `filePath` through the file
+ * API, whether or not that note is open. Unlike `writeStrokesAt` there
+ * is no open-note check: the file API names its note. Whether the host
+ * honours that for a closed note is unverified on the device.
+ */
+export async function writeStrokesToFile(
+  filePath: string,
+  page: number,
+  strokes: InkStroke[],
+  pen: PenStyle,
+): Promise<void> {
+  await writeStrokes(strokes, page, pen, undefined, undefined, false, undefined, filePath);
+}
+
+/**
+ * Inserts a new page into the note file `filePath` through the file API,
+ * without the note being open and without turning any view. The open
+ * note is not saved first: saving acts on whatever note is open, which
+ * is a different note here, and its unsaved edits are not ours to flush
+ * into a file-level operation on another note.
+ */
+export async function insertPageAfterFile(
+  filePath: string,
+  page: number,
+  likePage: number,
+): Promise<void> {
+  const before = await totalPages(filePath);
+  let template = BLANK_TEMPLATE;
+  try {
+    const t = await call<{name: string; md5: string}>(
+      'getNotePageTemplate',
+      () => PluginFileAPI.getNotePageTemplate(filePath, likePage),
+    );
+    if (t?.name && !(t.md5 && t.md5 !== '0')) {
+      template = t.name;
+    }
+  } catch {
+    // A template that cannot be named falls back to a blank page.
+  }
+  await callChecked('insertNotePage', () =>
+    PluginFileAPI.insertNotePage({notePath: filePath, page, template}),
+  );
+  const after = await totalPages(filePath);
+  if (after <= before) {
+    throw new UnexpectedError(
+      'insertNotePage',
+      undefined,
+      `the page count did not grow (${before} → ${after})`,
+    );
+  }
+}
+
+/** A page's elements from the note file, without saving the open note
+ * first (the open note may be a different one). */
+export async function readPageFile(
+  filePath: string,
+  page: number,
+): Promise<Element[]> {
+  const elements = await call<Element[] | null>('getElements', () =>
+    PluginFileAPI.getElements(page, filePath),
+  );
+  if (elements != null && !Array.isArray(elements)) {
+    unexpected('getElements', 'not a list');
+  }
+  return elements ?? [];
 }
 
 /** Deletes elements (highest number first) from `page` of `filePath`, only while it is open. */
@@ -934,4 +1146,37 @@ export function releaseElements(elements: Element[]): void {
   for (const e of elements) {
     PluginCommAPI.recycleElement(e.uuid);
   }
+}
+
+
+/** Recognises a whole note file's handwriting, page by page, through
+ * the file API (the note need not be open). Returns the text, pages
+ * separated by a blank line. Unverified quality/order on the device:
+ * this is the probe that finds out. */
+export async function recognizeNoteText(filePath: string): Promise<string> {
+  // The file API reads the saved file; writing still open on screen is
+  // not in it yet, so save first (saves whichever note is open).
+  await saveNote().catch(() => {});
+  const total = await totalPages(filePath);
+  const pages: string[] = [];
+  for (let page = 0; page < total; page++) {
+    const ctx = await fileNoteContext(filePath);
+    const elements = await readPageFile(filePath, page);
+    try {
+      const targets = elements.filter(e => RECOGNIZABLE.has(e.type));
+      if (targets.length === 0) {
+        pages.push('');
+        continue;
+      }
+      const text = await call<string | null>('recognizeElements', () =>
+        PluginCommAPI.recognizeElements(targets, ctx.size),
+      );
+      pages.push(text ?? '');
+    } finally {
+      for (const e of elements) {
+        PluginCommAPI.recycleElement(e.uuid);
+      }
+    }
+  }
+  return pages.join('\n\n').trim();
 }

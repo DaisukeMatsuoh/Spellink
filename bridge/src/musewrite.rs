@@ -1913,9 +1913,10 @@ mod tests {
         s.plugin_progress("w1", 2);
         s.plugin_progress("w1", 99);
         s.plugin_leaves("w1").unwrap();
-        let frame = s.plugin_ready("diary").unwrap();
-        assert_eq!(frame.text, "", "everything is already on the device");
-        assert_eq!(s.plugin_ack("w1", true, "").unwrap().state, WriteState::Written);
+        // Progress covering the whole text counts as written even
+        // without the ack, so the queue is not blocked behind it.
+        assert_eq!(s.get_write_status("w1").unwrap().state, WriteState::Written);
+        assert!(s.plugin_ready("diary").is_none());
     }
 
     #[test]

@@ -692,6 +692,8 @@ pub struct MuseWriteService {
     /// Terminal writes, oldest first, for the 16-item sweep (W12).
     terminal_order: VecDeque<String>,
     permissions: PermissionTable,
+    /// Latest recognised text per permitted note, pushed by the plugin.
+    note_texts: HashMap<String, String>,
     history: Arc<dyn NoteHistory>,
     /// Where the snapshot lives, when the bridge wired one up (`app::serve`).
     /// `None` in tests and in callers that do not want disk writes: then the
@@ -718,7 +720,8 @@ impl std::fmt::Debug for MuseWriteService {
 
 impl MuseWriteService {
     pub fn new(history: Arc<dyn NoteHistory>) -> Self {
-        MuseWriteService { writes: HashMap::new(), queues: HashMap::new(), terminal_order: VecDeque::new(), permissions: PermissionTable::new(), history, store_path: None, last_save_error: None, save_log_pending: None }
+        MuseWriteService { writes: HashMap::new(), queues: HashMap::new(), terminal_order: VecDeque::new(), permissions: PermissionTable::new(),
+            note_texts: HashMap::new(), history, store_path: None, last_save_error: None, save_log_pending: None }
     }
 
     /// Wires the on-disk snapshot up (called once, by `app::serve`, after
@@ -1199,7 +1202,19 @@ impl MuseWriteService {
         self.permissions.is_kill_on()
     }
 
-    /// `read_note`: bridge history only. Full-note reading needs a plugin SDK
+    /// The plugin pushes a permitted note's recognised text; only
+    /// permitted notes are kept, capped like a read.
+    pub fn set_note_text(&mut self, note_id: &str, text: String) {
+        if valid_id(note_id) && self.permissions.allows_write(note_id) {
+            self.note_texts.insert(
+                note_id.to_string(),
+                text.chars().take(64_000).collect(),
+            );
+        }
+    }
+
+    /// `read_note`: the plugin-pushed recognised text when present,
+    /// else bridge history only. Full-note reading needs a plugin SDK
     /// call that is still unverified (ADR 0025), so this never claims to
     /// return the note's full text.
     pub fn read_note(&self, note_id: &str, max_chars: i64) -> Result<ReadNote, WriteFailure> {
@@ -1208,6 +1223,10 @@ impl MuseWriteService {
         }
         if !self.permissions.allows_write(note_id) {
             return Err(WriteFailure::NotPermitted);
+        }
+        if let Some(full) = self.note_texts.get(note_id) {
+            let text: String = full.chars().take(max_chars.max(0) as usize).collect();
+            return Ok(ReadNote { text, full_text_available: true });
         }
         let turns = self.history.recent(note_id, max_chars);
         let mut text = String::new();
@@ -1237,6 +1256,18 @@ impl MuseWriteService {
     pub fn plugin_ready(&mut self, note_id: &str) -> Option<DeliveryFrame> {
         if !self.permissions.allows_write(note_id) {
             return None;
+        }
+        // A queued write whose progress already covers the whole text
+        // (ack lost) is written, not delivered again with empty text.
+        loop {
+            let head = self.next_queued(note_id)?;
+            let done = self.writes.get(&head).is_some_and(|r| {
+                r.delivered_chars >= r.text.chars().count()
+            });
+            if !done {
+                break;
+            }
+            self.event(&head, WriteEvent::Written);
         }
         let write_id = self.next_queued(note_id)?;
         let (state, _) = {
@@ -1304,6 +1335,17 @@ impl MuseWriteService {
     /// W6: the plugin left while delivering; the write goes back to the queue.
     /// Written strokes are not rolled back (muse-write.md W6).
     pub fn plugin_leaves(&mut self, write_id: &str) -> Option<WriteStatus> {
+        // Progress already reported the whole text on the device: the
+        // write is done even though the ack never arrived (the session
+        // ended first). Requeueing it would block the note's queue
+        // behind a write that is already written.
+        let done = self.writes.get(write_id).is_some_and(|r| {
+            r.state == WriteState::Delivering
+                && r.delivered_chars >= r.text.chars().count()
+        });
+        if done {
+            return self.event(write_id, WriteEvent::Written);
+        }
         self.event(write_id, WriteEvent::PluginLeaves)
     }
 

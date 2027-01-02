@@ -12,13 +12,14 @@ import {t} from '../i18n';
 import type {Settings} from '../protocol';
 import {forgetThisNote} from '../forget';
 import {MuseDelivery} from '../museDelivery';
+import {acquireMuseGate, releaseMuseGate} from '../museGate';
 import {
   grantNote,
-  musePermissionToggleEnabled,
   parsePermittedNotes,
   permittedNotesMessage,
   revokeNote,
 } from '../musePermission';
+import {listNotes, noteLabel} from '../noteList';
 import {closeView, ensurePermissions, noteContext} from '../sdk';
 import {show} from '../session';
 import {Button, Section, styles, Switch} from './common';
@@ -55,6 +56,27 @@ export function SettingsScreen() {
   /** The note that is open now (its file path is the note id the bridge
    * uses); null when the settings were opened from the plugin list. */
   const [currentNote, setCurrentNote] = useState<string | null>(null);
+  /** Every note on the device, for the permission list below; null while
+   * the list is still being read. Permission is picked from this list, so
+   * the settings do not have to be opened from inside a note. */
+  const [notes, setNotes] = useState<string[] | null>(null);
+  useEffect(() => {
+    let live = true;
+    listNotes()
+      .then(found => {
+        if (live) {
+          setNotes(found);
+        }
+      })
+      .catch(() => {
+        if (live) {
+          setNotes([]);
+        }
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
   /** What the delivery callbacks read: the state above, as it is now (the
    * connection's handlers are set once, when it is made). */
   const permittedRef = useRef<string[]>([]);
@@ -73,6 +95,9 @@ export function SettingsScreen() {
   useEffect(() => {
     let c: BridgeConnection | null = null;
     let delivery: MuseDelivery | null = null;
+    // Delivery has one owner at a time (museGate.ts); when the resident
+    // listener owns it, settings only change permissions.
+    const ownsDelivery = acquireMuseGate('settings');
     (async () => {
       await ensurePermissions();
       try {
@@ -85,7 +110,7 @@ export function SettingsScreen() {
       // (muse-write.md W5): there is no resident connection in the plugin,
       // so a delivery only runs while the settings are open. The settings
       // frames above keep working as before.
-      delivery = new MuseDelivery({
+      delivery = ownsDelivery ? new MuseDelivery({
         send: m => c?.send(m),
         settings: () =>
           settingsRef.current ?? {
@@ -97,7 +122,7 @@ export function SettingsScreen() {
           },
         permittedNotes: () => permittedRef.current,
         askFinished: () => getAskState().finished,
-      });
+      }) : null;
       c.onMessage = m => {
         if (m.type === 'settings') {
           setSettings(m.settings);
@@ -137,7 +162,7 @@ export function SettingsScreen() {
           // connection can take a delivery for it (W5). Never to a
           // bridge without Muse support: it does not know the frame
           // and would close the connection.
-          if (c?.museSupported && seeded.includes(ctx.filePath)) {
+          if (ownsDelivery && c?.museSupported && seeded.includes(ctx.filePath)) {
             c.send({type: 'museReady', note: ctx.filePath});
           }
         })
@@ -146,6 +171,9 @@ export function SettingsScreen() {
     return () => {
       delivery?.stop();
       c?.close();
+      if (ownsDelivery) {
+        releaseMuseGate('settings');
+      }
     };
   }, []);
 
@@ -166,28 +194,28 @@ export function SettingsScreen() {
     [change, settings],
   );
 
-  /** The Muse permission toggle (ADR 0025, table 2, P1): grants or revokes
-   * the note that is open now, and sends the whole permitted list to the
-   * bridge, which saves it. MCP cannot change permission. */
+  /** A Muse permission toggle (ADR 0025, table 2, P1): grants or revokes
+   * one note from the list below, and sends the whole permitted list to
+   * the bridge, which saves it. MCP cannot change permission. */
   const toggleMusePermission = useCallback(
-    (granted: boolean) => {
-      if (!conn || !currentNote || !conn.museSupported) {
+    (note: string, granted: boolean) => {
+      if (!conn || !conn.museSupported) {
         return; // an older bridge would drop the connection on this frame
       }
       const next = granted
-        ? grantNote(permitted, currentNote)
-        : revokeNote(permitted, currentNote);
+        ? grantNote(permitted, note)
+        : revokeNote(permitted, note);
       const msg = permittedNotesMessage(next);
       if (!msg) {
         return; // the list is not one the bridge would accept: leave it alone
       }
       setPermitted(next);
       conn.send(msg);
-      if (granted) {
-        // The note just became permitted: tell the bridge this connection
-        // can take a delivery for it (W5), so a queued write need not wait
-        // for the next connection.
-        conn.send({type: 'museReady', note: currentNote});
+      if (granted && note === currentNote) {
+        // The open note just became permitted: tell the bridge this
+        // connection can take a delivery for it (W5), so a queued write
+        // need not wait for the next connection.
+        conn.send({type: 'museReady', note});
       }
     },
     [conn, currentNote, permitted],
@@ -284,24 +312,13 @@ export function SettingsScreen() {
         </Section>
 
         <Section title={t('sectionMuse')}>
-          <Switch
-            label={t('musePermissionLabel')}
-            help={t('musePermissionHelp')}
-            value={!!currentNote && permitted.includes(currentNote)}
-            disabled={
-              !musePermissionToggleEnabled(museSupported, !!conn, currentNote)
-            }
-            onChange={() =>
-              toggleMusePermission(
-                !(!!currentNote && permitted.includes(currentNote)),
-              )
-            }
-          />
-          {conn && !museSupported ? (
-            <Text style={styles.help}>{t('musePermissionUnsupported')}</Text>
-          ) : !currentNote ? (
-            <Text style={styles.help}>{t('musePermissionNoNote')}</Text>
-          ) : null}
+          <Text style={styles.help}>{t('musePermissionHelp')}</Text>
+          <View style={styles.row}>
+            <Button
+              label={t('museNoteListButton')}
+              onPress={() => show('museNotes')}
+            />
+          </View>
         </Section>
 
         <Section title={t('sectionData')}>

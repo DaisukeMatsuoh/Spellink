@@ -8,7 +8,7 @@ use crate::devices::registry::{Conn, DENY_UNKNOWN_DEVICE};
 use crate::history::Turn;
 use crate::layout::{Composer, Layout, capacity};
 use crate::musewrite::{MAX_PERSISTED_NOTES, valid_id};
-use crate::protocol::{self, ClientMessage, Done, ErrorFrame, HistoryCleared, LineFrame, MuseWrite, MuseWriteCancel, PairDenied, PairGrant, ProbeAck, SettingsReply, Status, Welcome};
+use crate::protocol::{self, ClientMessage, Done, ErrorFrame, HistoryCleared, LineFrame, MuseReadyResult, MuseWrite, MuseWriteCancel, PairDenied, PairGrant, ProbeAck, SettingsReply, Status, Welcome};
 use crate::provider::{self, AskError, Request, Sink};
 use crate::securechan::{self, Channel};
 use futures_util::StreamExt;
@@ -221,6 +221,7 @@ impl Session {
     }
 
     fn fail(&self, code: &str, msg: &str) {
+        self.log(&format!("session fail {code}: {msg}"));
         self.send(&ErrorFrame::new("", code, msg));
         self.close_with(code);
     }
@@ -521,6 +522,12 @@ impl Session {
                         svc.lock().unwrap().plugin_progress(&m.id, base + m.written_chars.unwrap().min(2000));
                     }
                 }
+                "museNoteText" => {
+                    if let (Some(svc), Some(text)) = (&self.deps.muse_write, &m.text) {
+                        svc.lock().unwrap().set_note_text(&m.note, text.clone());
+                        self.log(&format!("muse note text: {} chars", text.chars().count()));
+                    }
+                }
                 "museReady" => {
                     // W5: the plugin is ready to receive a delivery for the
                     // note that is open now. The bridge starts the head of
@@ -540,7 +547,11 @@ impl Session {
                     if self.muse_delivery.lock().unwrap().is_some() {
                         return;
                     }
-                    if let Some(frame) = svc.lock().unwrap().plugin_ready(&m.note) {
+                    let ready = svc.lock().unwrap().plugin_ready(&m.note);
+                    if ready.is_none() {
+                        self.send(&MuseReadyResult { kind: "museReadyResult", note: m.note.clone() });
+                    }
+                    if let Some(frame) = ready {
                         *self.muse_delivery.lock().unwrap() = Some(MuseDelivery {
                             write_id: frame.write_id.clone(),
                             text: frame.text.clone(),

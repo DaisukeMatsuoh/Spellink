@@ -76,6 +76,8 @@ export const fakeNote = {
   /** Times the plugin moved the user to another page. */
   jumps: 0,
   inserted: [] as number[],
+  /** File-API element inserts: which note file and page they named. */
+  fileWrites: [] as Array<{path: string; page: number; count: number}>,
   saves: 0,
   /** Simulate a delete that reports success but removes nothing. */
   ignoreNextDelete: false,
@@ -122,6 +124,7 @@ export const fakeNote = {
     this.strayJumps = 0;
     this.jumps = 0;
     this.inserted = [];
+    this.fileWrites = [];
     this.saves = 0;
     this.ignoreNextDelete = false;
     this.totalPages = 1;
@@ -307,6 +310,16 @@ export const PluginNoteAPI = {
 };
 
 export const PluginFileAPI = {
+  async insertElements(path: string, page: number, elements: Element[]) {
+    if (fakeNote.refuse.has('insertElements')) {
+      return ok(false);
+    }
+    fakeNote.fileWrites.push({path, page, count: elements.length});
+    const list = fakeNote.file.get(page) ?? [];
+    list.push(...elements);
+    fakeNote.file.set(page, list);
+    return ok(true);
+  },
   async getElements(page: number) {
     return ok([...(fakeNote.file.get(page) ?? [])]);
   },

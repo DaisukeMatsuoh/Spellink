@@ -95,6 +95,10 @@ pub struct ClientMessage {
     /// only the remainder. `None` when the frame does not say.
     #[serde(default, rename = "writtenChars", skip_serializing_if = "Option::is_none")]
     pub written_chars: Option<usize>,
+    /// `museNoteText`: the recognised text of a permitted note, pushed
+    /// by the plugin so `read_note` can return it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 impl ClientMessage {
@@ -233,6 +237,18 @@ pub struct MuseWrite {
     pub id: String,
     pub note: String,
     pub text: String,
+}
+
+/// The answer to a `museReady` that started no delivery (nothing queued
+/// for that note, or it is not permitted): the plugin asks about its
+/// permitted notes one at a time and waits for this (or a `museWrite`)
+/// before asking about the next, so readiness is synchronised instead
+/// of staggered by a timer.
+#[derive(Debug, Serialize)]
+pub struct MuseReadyResult {
+    #[serde(rename = "type")]
+    pub kind: &'static str, // "museReadyResult"
+    pub note: String,
 }
 
 /// Cancels a `museWrite` delivery in flight (W7); written strokes are kept.

@@ -46,7 +46,7 @@ export function Switch({
   disabled,
 }: {
   label: string;
-  help: string;
+  help?: string;
   value: boolean;
   onChange: () => void;
   disabled?: boolean;
@@ -60,7 +60,7 @@ export function Switch({
       style={styles.switchRow}>
       <View style={styles.switchText}>
         <Text style={styles.label}>{label}</Text>
-        <Text style={styles.help}>{help}</Text>
+        {help ? <Text style={styles.help}>{help}</Text> : null}
       </View>
       <View
         style={[

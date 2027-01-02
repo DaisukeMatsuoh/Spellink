@@ -375,13 +375,16 @@ describe('MuseDelivery', () => {
     expect(sent.some(m => m.type === 'museWriteLayout')).toBe(false);
   });
 
-  it('refuses a write for a note that is not the open one', async () => {
+  it('writes into a note that is not the open one, through the file API', async () => {
     fakeNote.currentFile = '/other.note';
     delivery.handleWrite(write('w1'));
+    await waitForLayout('w1');
+    delivery.handleLine(line('w1', 1));
+    delivery.handleDone(done('w1', 2));
     const ack = await waitForAck('w1');
-    expect(ack.reason).toBe('note_mismatch');
-    expect(ack.ok).toBe(false);
-    expect(sent.some(m => m.type === 'museWriteLayout')).toBe(false);
+    expect(ack.ok).toBe(true);
+    expect(fakeNote.fileWrites).toEqual([{path: NOTE, page: 0, count: 1}]);
+    expect(fakeNote.strayWrites).toBe(0);
   });
 
   it('acks busy when a lasso answer is still running after the wait', async () => {

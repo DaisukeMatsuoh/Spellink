@@ -20,6 +20,7 @@
 // history only. Whether the plugin SDK can read a note's full text is still
 // unverified on a real device (ADR 0025).
 
+import {trace} from './trace';
 import {getAskState} from './askController';
 import {MAX_EXTRA_PAGES} from './frames';
 import {freeLimit, type Box} from './freeSpace';
@@ -38,11 +39,15 @@ import {
   boxesOf,
   CallTimeoutError,
   currentPen,
+  fileNoteContext,
   insertPageAfter,
+  insertPageAfterFile,
   NoteMovedError,
   noteContext,
   readPage,
+  readPageFile,
   writeStrokesAt,
+  writeStrokesToFile,
   type NoteContext,
   type PenStyle,
 } from './sdk';
@@ -241,8 +246,11 @@ export function museWriteLayoutMessage(
 
 interface ActiveDelivery {
   id: string;
-  /** The note id is the open note's file path. */
+  /** The note id is the note's file path. */
   note: string;
+  /** Whether that note is the open one. A write into a note that is not
+   * open goes through the file API instead of the comm API. */
+  open: boolean;
   /** Page the delivery starts on (after a fresh page was inserted, if any). */
   page: number;
   pen: PenStyle;
@@ -336,7 +344,11 @@ export class MuseDelivery {
           return;
         }
         while (a.pagesReady <= m.page) {
-          await insertPageAfter(a.note, a.page + a.pagesReady, a.page);
+          if (a.open) {
+            await insertPageAfter(a.note, a.page + a.pagesReady, a.page);
+          } else {
+            await insertPageAfterFile(a.note, a.page + a.pagesReady, a.page);
+          }
           a.pagesReady++;
         }
         // A few strokes at a time, so the append is seen being written,
@@ -345,12 +357,21 @@ export class MuseDelivery {
           if (a.stopped || a.finished) {
             return;
           }
-          await writeStrokesAt(
-            a.note,
-            a.page + m.page,
-            strokes.slice(i, i + STROKES_PER_STEP),
-            a.pen,
-          );
+          if (a.open) {
+            await writeStrokesAt(
+              a.note,
+              a.page + m.page,
+              strokes.slice(i, i + STROKES_PER_STEP),
+              a.pen,
+            );
+          } else {
+            await writeStrokesToFile(
+              a.note,
+              a.page + m.page,
+              strokes.slice(i, i + STROKES_PER_STEP),
+              a.pen,
+            );
+          }
         }
         if (!a.stopped && !a.finished) {
           // This line is on the device: report progress at once, so a
@@ -452,17 +473,24 @@ export class MuseDelivery {
       this.cancelled.delete(m.id);
       return;
     }
+    // The write's note may not be the open one. That used to fail the
+    // delivery (`note_mismatch`); now it is attempted through the file
+    // API, which names its note, so a queued write can land while
+    // another note (or no note) is open. Whether the host honours that
+    // for a closed note is being verified on the device; a failure acks
+    // as before and the bridge retries.
     let ctx: NoteContext;
+    let open = false;
     try {
-      ctx = await noteContext();
+      const current = await noteContext().catch(() => null);
+      if (current && current.filePath === m.note) {
+        ctx = current;
+        open = true;
+      } else {
+        ctx = await fileNoteContext(m.note);
+      }
     } catch (e) {
       this.ack(m.id, false, reasonOf(e));
-      return;
-    }
-    if (ctx.filePath !== m.note) {
-      // The note the bridge means is not the one open now (it was
-      // closed, or another note was opened): W6's `note_closed`.
-      this.ack(m.id, false, 'note_mismatch');
       return;
     }
     let pen: PenStyle;
@@ -474,7 +502,7 @@ export class MuseDelivery {
     }
     let placed: {page: number; layout: LayoutParams};
     try {
-      placed = await this.place(ctx, [...m.text].length);
+      placed = await this.place(ctx, [...m.text].length, open);
     } catch (e) {
       this.ack(m.id, false, reasonOf(e));
       return;
@@ -490,6 +518,7 @@ export class MuseDelivery {
     const active: ActiveDelivery = {
       id: m.id,
       note: m.note,
+      open,
       page: placed.page,
       pen,
       writes: Promise.resolve(),
@@ -514,6 +543,7 @@ export class MuseDelivery {
       this.ack(m.id, false, 'write_failed');
       return;
     }
+    trace('museDelivery.layout', {d: JSON.stringify(layoutMsg.layout)});
     this.deps.send(layoutMsg);
     const outcome = await wait;
     this.active = null;
@@ -549,6 +579,7 @@ export class MuseDelivery {
   private async place(
     ctx: NoteContext,
     textChars: number,
+    open: boolean,
   ): Promise<{page: number; layout: LayoutParams}> {
     const settings = this.deps.settings();
     const margin = Math.round(ctx.size.width * 0.06);
@@ -559,7 +590,9 @@ export class MuseDelivery {
     const pageBottom = ctx.size.height - margin;
     let boxes: Box[] = [];
     try {
-      const elements = await readPage(ctx.filePath, ctx.page);
+      const elements = open
+        ? await readPage(ctx.filePath, ctx.page)
+        : await readPageFile(ctx.filePath, ctx.page);
       boxes = await boxesOf(elements, SCAN_BUDGET_MS);
     } catch (e) {
       if (e instanceof NoteMovedError || e instanceof CallTimeoutError) {
@@ -567,7 +600,7 @@ export class MuseDelivery {
       }
       // A page that cannot be read is treated as full (a fresh page),
       // rather than writing over unknown content.
-      return this.freshPage(ctx);
+      return this.freshPage(ctx, open);
     }
     if (boxes.length === 0) {
       return {page: ctx.page, layout: appendLayout(ctx, null, settings)};
@@ -623,30 +656,27 @@ export class MuseDelivery {
         }
       }
     }
-    return this.freshPage(ctx);
+    return this.freshPage(ctx, open);
   }
 
   private async freshPage(
     ctx: NoteContext,
+    open: boolean,
   ): Promise<{page: number; layout: LayoutParams}> {
-    await insertPageAfter(ctx.filePath, ctx.page + 1, ctx.page);
+    if (open) {
+      await insertPageAfter(ctx.filePath, ctx.page + 1, ctx.page);
+    } else {
+      await insertPageAfterFile(ctx.filePath, ctx.page + 1, ctx.page);
+    }
     const page = ctx.page + 1;
     return {page, layout: appendLayout({...ctx, page}, null, this.deps.settings())};
   }
 
-  /** After an ack, ask the bridge for the next write for this note, if the
-   * note is still the open, permitted one. */
+  /** After an ack, ask the bridge for the next write for this note, if
+   * it is still permitted. The note need not be open: a write into a
+   * closed note goes through the file API. */
   private async pullNext(note: string): Promise<void> {
     if (this.stopped) {
-      return;
-    }
-    let ctx: NoteContext;
-    try {
-      ctx = await noteContext();
-    } catch {
-      return; // the note closed: nothing more to pull on this connection
-    }
-    if (ctx.filePath !== note) {
       return;
     }
     if (!this.deps.permittedNotes().includes(note)) {

@@ -496,6 +496,29 @@ export async function noteContext(): Promise<NoteContext> {
   return {filePath, page, size};
 }
 
+/**
+ * A note's context from its file alone, without it being open: its last
+ * page and that page's size. For Muse writes into a permitted note that
+ * is not the open one; whether the file APIs below really write into a
+ * closed note is what the receive screen is finding out on the device.
+ */
+export async function fileNoteContext(filePath: string): Promise<NoteContext> {
+  const total = await totalPages(filePath);
+  const page = Math.max(0, total - 1);
+  const size = await call<Size>('getPageSize', () =>
+    PluginFileAPI.getPageSize(filePath, page),
+  );
+  if (
+    !isFiniteNumber(size?.width) ||
+    !isFiniteNumber(size?.height) ||
+    size.width <= 0 ||
+    size.height <= 0
+  ) {
+    unexpected('getPageSize', 'not a size');
+  }
+  return {filePath, page, size};
+}
+
 export async function lassoRect(): Promise<Rect> {
   const r = await call<Rect>('getLassoRect', () =>
     PluginCommAPI.getLassoRect(),
@@ -656,6 +679,9 @@ export async function writeStrokes(
   keepInCache = false,
   /** Layer index to write into; leave out to let the note app choose (the usual case). */
   layer?: number,
+  /** Write into this note file through the file API instead of the open
+   * note through the comm API (a Muse write into a note that is not open). */
+  filePath?: string,
 ): Promise<string[]> {
   const mode = await probeFillMode();
   const elements: Element[] = [];
@@ -692,9 +718,15 @@ export async function writeStrokes(
       }
     }
     const t = Date.now();
-    await callChecked('insertPageElements', () =>
-      PluginCommAPI.insertPageElements(elements, page, layer),
-    );
+    if (filePath) {
+      await callChecked('insertElements', () =>
+        PluginFileAPI.insertElements(filePath, page, elements),
+      );
+    } else {
+      await callChecked('insertPageElements', () =>
+        PluginCommAPI.insertPageElements(elements, page, layer),
+      );
+    }
     if (timing) {
       timing.insert += Date.now() - t;
     }
@@ -928,6 +960,74 @@ export async function writeStrokesAt(
   }
 }
 
+/**
+ * Writes strokes to `page` of the note file `filePath` through the file
+ * API, whether or not that note is open. Unlike `writeStrokesAt` there
+ * is no open-note check: the file API names its note. Whether the host
+ * honours that for a closed note is unverified on the device.
+ */
+export async function writeStrokesToFile(
+  filePath: string,
+  page: number,
+  strokes: InkStroke[],
+  pen: PenStyle,
+): Promise<void> {
+  await writeStrokes(strokes, page, pen, undefined, undefined, false, undefined, filePath);
+}
+
+/**
+ * Inserts a new page into the note file `filePath` through the file API,
+ * without the note being open and without turning any view. The open
+ * note is not saved first: saving acts on whatever note is open, which
+ * is a different note here, and its unsaved edits are not ours to flush
+ * into a file-level operation on another note.
+ */
+export async function insertPageAfterFile(
+  filePath: string,
+  page: number,
+  likePage: number,
+): Promise<void> {
+  const before = await totalPages(filePath);
+  let template = BLANK_TEMPLATE;
+  try {
+    const t = await call<{name: string; md5: string}>(
+      'getNotePageTemplate',
+      () => PluginFileAPI.getNotePageTemplate(filePath, likePage),
+    );
+    if (t?.name && !(t.md5 && t.md5 !== '0')) {
+      template = t.name;
+    }
+  } catch {
+    // A template that cannot be named falls back to a blank page.
+  }
+  await callChecked('insertNotePage', () =>
+    PluginFileAPI.insertNotePage({notePath: filePath, page, template}),
+  );
+  const after = await totalPages(filePath);
+  if (after <= before) {
+    throw new UnexpectedError(
+      'insertNotePage',
+      undefined,
+      `the page count did not grow (${before} → ${after})`,
+    );
+  }
+}
+
+/** A page's elements from the note file, without saving the open note
+ * first (the open note may be a different one). */
+export async function readPageFile(
+  filePath: string,
+  page: number,
+): Promise<Element[]> {
+  const elements = await call<Element[] | null>('getElements', () =>
+    PluginFileAPI.getElements(page, filePath),
+  );
+  if (elements != null && !Array.isArray(elements)) {
+    unexpected('getElements', 'not a list');
+  }
+  return elements ?? [];
+}
+
 /** Deletes elements (highest number first) from `page` of `filePath`, only while it is open. */
 export async function deleteElementsAt(
   filePath: string,
@@ -1046,4 +1146,37 @@ export function releaseElements(elements: Element[]): void {
   for (const e of elements) {
     PluginCommAPI.recycleElement(e.uuid);
   }
+}
+
+
+/** Recognises a whole note file's handwriting, page by page, through
+ * the file API (the note need not be open). Returns the text, pages
+ * separated by a blank line. Unverified quality/order on the device:
+ * this is the probe that finds out. */
+export async function recognizeNoteText(filePath: string): Promise<string> {
+  // The file API reads the saved file; writing still open on screen is
+  // not in it yet, so save first (saves whichever note is open).
+  await saveNote().catch(() => {});
+  const total = await totalPages(filePath);
+  const pages: string[] = [];
+  for (let page = 0; page < total; page++) {
+    const ctx = await fileNoteContext(filePath);
+    const elements = await readPageFile(filePath, page);
+    try {
+      const targets = elements.filter(e => RECOGNIZABLE.has(e.type));
+      if (targets.length === 0) {
+        pages.push('');
+        continue;
+      }
+      const text = await call<string | null>('recognizeElements', () =>
+        PluginCommAPI.recognizeElements(targets, ctx.size),
+      );
+      pages.push(text ?? '');
+    } finally {
+      for (const e of elements) {
+        PluginCommAPI.recycleElement(e.uuid);
+      }
+    }
+  }
+  return pages.join('\n\n').trim();
 }

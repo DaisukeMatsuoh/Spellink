@@ -166,6 +166,12 @@ export function parseFrame(raw: unknown, maxPage: number): Parsed {
       }
       return {kind: 'frame', frame: raw as unknown as BridgeMessage};
     }
+    case 'museReadyResult': {
+      if (!validNoteId(raw.note)) {
+        return bad('museReadyResult without a note id');
+      }
+      return {kind: 'frame', frame: raw as unknown as BridgeMessage};
+    }
     case 'museWriteCancel':
       if (!validNoteId(raw.id)) {
         return bad('museWriteCancel without a write id');

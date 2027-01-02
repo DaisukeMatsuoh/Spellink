@@ -112,13 +112,28 @@ export const STRINGS = {
     sectionMuse: 'Muse writes',
     musePermissionLabel: 'Let Muse read and write in this note',
     musePermissionHelp:
-      'Only for the note that is open now. The bridge remembers the list; the plugin cannot store it on the device. Muse writes only into notes you permit here.',
+      'Choose the notes Muse may read and write in. The bridge remembers the list; the plugin cannot store it on the device. Muse writes only into notes you permit here.',
+    museNoteListLoading: 'Reading the notes on this device…',
+    museNoteListEmpty: 'No notes were found on this device.',
     musePermissionNoNote:
       'Open the settings from inside a note to change this.',
     musePermissionUnsupported:
       'This bridge does not support Muse writes yet, so this cannot be changed here. Update the bridge to use it.',
     sectionData: 'Data',
     sectionSupport: 'Support',
+    museReceiveButton: 'Muse inbox',
+    museReceiveTitle: 'Muse inbox',
+    museReceiveWaiting:
+      'Waiting for Muse writes for this note. Anything already queued will be written now.',
+    museReceiveWriting: 'Writing…',
+    museReceiveWritten: 'Written. Close this screen to see it in the note.',
+    museReceiveCount: '{n} written in this session.',
+    museReceiveNoNote: 'Open this from inside a note.',
+    museReceiveNotPermitted:
+      'This note is not permitted for Muse writes yet. Permit it in the settings note list.',
+    museReceiveHelp:
+      'Writes wait in the bridge queue until this screen is opened. Nothing arrives while no plugin screen is open.',
+    museNoteListButton: 'Choose notes',
   },
   ja: {
     askButton: 'AIに聞く',
@@ -230,12 +245,27 @@ export const STRINGS = {
     sectionMuse: 'Muse からの書き込み',
     musePermissionLabel: 'このノートを Muse に読ませる・書かせる',
     musePermissionHelp:
-      'いま開いているノートだけです。許可の一覧はブリッジが保存します（プラグインは端末に保存できません）。Muse からの書き込みは、ここで許可したノートだけに届きます。',
+      'Muse に読ませる・書かせるノートを選んでください。許可の一覧はブリッジが保存します（プラグインは端末に保存できません）。Muse からの書き込みは、ここで許可したノートだけに届きます。',
+    museNoteListLoading: '端末のノートを読み込んでいます…',
+    museNoteListEmpty: '端末にノートが見つかりませんでした。',
     musePermissionNoNote: 'ノートの中から設定を開くと、切り替えられます。',
     musePermissionUnsupported:
       'このブリッジは Muse からの書き込みに対応していないため、ここでは変更できません。ブリッジを更新してください。',
     sectionData: 'データ',
     sectionSupport: 'サポート',
+    museReceiveButton: 'Muse 受信',
+    museReceiveTitle: 'Muse 受信',
+    museReceiveWaiting:
+      'このノートへの Muse からの書き込みを待っています。たまっている分は今書かれます。',
+    museReceiveWriting: '書いています…',
+    museReceiveWritten: '書けました。この画面を閉じるとノートで見られます。',
+    museReceiveCount: 'この画面で {n} 件書きました。',
+    museReceiveNoNote: 'ノートの中から開いてください。',
+    museReceiveNotPermitted:
+      'このノートはまだ Muse からの書き込みを許可されていません。設定のノート一覧で許可してください。',
+    museReceiveHelp:
+      '書き込みは、この画面を開くまでブリッジの待ち行列にたまります。プラグインの画面が開いていない間は何も届きません。',
+    museNoteListButton: 'ノートを選ぶ',
   },
   es: {
     askButton: 'Preguntar a la IA',
@@ -347,13 +377,28 @@ export const STRINGS = {
     sectionMuse: 'Escritura de Muse',
     musePermissionLabel: 'Permitir que Muse lea y escriba en esta nota',
     musePermissionHelp:
-      'Solo para la nota abierta ahora. El puente recuerda la lista; el plugin no puede guardarla en el dispositivo. Muse solo escribe en las notas que permitas aquí.',
+      'Elige las notas que Muse puede leer y escribir. El puente recuerda la lista; el plugin no puede guardarla en el dispositivo. Muse solo escribe en las notas que permitas aquí.',
+    museNoteListLoading: 'Leyendo las notas de este dispositivo…',
+    museNoteListEmpty: 'No se encontraron notas en este dispositivo.',
     musePermissionNoNote:
       'Abre los ajustes desde dentro de una nota para cambiarlo.',
     musePermissionUnsupported:
       'Este puente aún no admite la escritura de Muse, así que esto no se puede cambiar aquí. Actualiza el puente para usarlo.',
     sectionData: 'Datos',
     sectionSupport: 'Soporte',
+    museReceiveButton: 'Buzón de Muse',
+    museReceiveTitle: 'Buzón de Muse',
+    museReceiveWaiting:
+      'Esperando escritos de Muse para esta nota. Lo que ya esté en cola se escribirá ahora.',
+    museReceiveWriting: 'Escribiendo…',
+    museReceiveWritten: 'Escrito. Cierra esta pantalla para verlo en la nota.',
+    museReceiveCount: '{n} escritos en esta sesión.',
+    museReceiveNoNote: 'Abre esto desde dentro de una nota.',
+    museReceiveNotPermitted:
+      'Esta nota aún no está permitida para los escritos de Muse. Permítela en la lista de notas de los ajustes.',
+    museReceiveHelp:
+      'Los escritos esperan en la cola del puente hasta que se abre esta pantalla. Nada llega mientras no haya una pantalla del plugin abierta.',
+    museNoteListButton: 'Elegir notas',
   },
   fr: {
     askButton: 'Demander à l’IA',
@@ -466,12 +511,27 @@ export const STRINGS = {
     sectionMuse: 'Écriture de Muse',
     musePermissionLabel: 'Autoriser Muse à lire et écrire dans cette note',
     musePermissionHelp:
-      'Uniquement pour la note ouverte. Le pont conserve la liste ; le plugin ne peut pas la stocker sur l’appareil. Muse n’écrit que dans les notes autorisées ici.',
+      'Choisissez les notes que Muse peut lire et écrire. Le pont conserve la liste ; le plugin ne peut pas la stocker sur l’appareil. Muse n’écrit que dans les notes autorisées ici.',
+    museNoteListLoading: 'Lecture des notes de cet appareil…',
+    museNoteListEmpty: 'Aucune note trouvée sur cet appareil.',
     musePermissionNoNote:
       'Ouvrez les réglages depuis une note pour modifier ce réglage.',
     musePermissionUnsupported:
       'Ce pont ne prend pas encore en charge l’écriture de Muse, ce réglage ne peut donc pas être modifié ici. Mettez le pont à jour pour l’utiliser.',
     sectionData: 'Données',
     sectionSupport: 'Assistance',
+    museReceiveButton: 'Boîte Muse',
+    museReceiveTitle: 'Boîte Muse',
+    museReceiveWaiting:
+      'En attente des écrits de Muse pour cette note. Ce qui est déjà en file sera écrit maintenant.',
+    museReceiveWriting: 'Écriture…',
+    museReceiveWritten: 'Écrit. Fermez cet écran pour le voir dans la note.',
+    museReceiveCount: '{n} écrits dans cette session.',
+    museReceiveNoNote: 'Ouvrez ceci depuis une note.',
+    museReceiveNotPermitted:
+      'Cette note n’est pas encore autorisée pour les écrits de Muse. Autorisez-la dans la liste des notes des réglages.',
+    museReceiveHelp:
+      'Les écrits attendent dans la file du pont jusqu’à l’ouverture de cet écran. Rien n’arrive tant qu’aucun écran du plugin n’est ouvert.',
+    museNoteListButton: 'Choisir les notes',
   },
 } as const;

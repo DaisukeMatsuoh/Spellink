@@ -108,6 +108,7 @@ export type ClientMessage =
    * delivery is acked, to pull the next write for the note.
    */
   | {type: 'museReady'; note: string}
+  | {type: 'museNoteText'; note: string; text: string}
   /**
    * The placement for a `museWrite` delivery (W5): where the appended text
    * goes, worked out by `museDelivery.ts` from the open note. The bridge
@@ -182,4 +183,6 @@ export type BridgeMessage =
       text: string;
     }
   /** Cancels a `museWrite` delivery in flight; written strokes are kept. */
-  | {type: 'museWriteCancel'; id: string; seq?: number};
+  | {type: 'museWriteCancel'; id: string; seq?: number}
+  /** A `museReady` that started no delivery: ask about the next note. */
+  | {type: 'museReadyResult'; note: string};
